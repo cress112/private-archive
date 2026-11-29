@@ -98,7 +98,7 @@ pub(super) fn row(row: &Row<'_>) -> rusqlite::Result<ObjectMetadata> {
     Ok(ObjectMetadata {
         location: Location::Remote(ObjectId {
             namespace: row.get(0)?,
-            scheme: row.get(1)?,
+            scheme: row.get::<_, String>(1)?.into(),
             authority: row.get(2)?,
             key,
         }),

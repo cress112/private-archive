@@ -70,6 +70,7 @@ pub struct ErrorContext {
     pub destination_uri: Option<String>,
     pub request_id: Option<String>,
     pub causes: Vec<String>,
+    pub retryable: bool,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -98,6 +99,10 @@ impl OperationError {
         self.context.source_uri = Some(location.display());
         self
     }
+    pub fn retryable(mut self) -> Self {
+        self.context.retryable = true;
+        self
+    }
     pub fn io(stage: &'static str, location: &Location, error: std::io::Error) -> Self {
         let kind = match error.kind() {
             std::io::ErrorKind::NotFound => ErrorKind::NotFound,
@@ -112,6 +117,7 @@ impl OperationError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarningCategory {
+    Conflict,
     Index,
     Attributes,
     Verification,

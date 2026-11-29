@@ -1,12 +1,20 @@
 use crate::*;
 use archive_domain::*;
 use archive_index::{IndexWrite, MetadataPatch};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use std::{
     path::PathBuf,
+    pin::pin,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::Instant,
+};
+
+const COPY_PREFLIGHT_CONCURRENCY: usize = 8;
+const COPY_TRANSFER_CONCURRENCY: usize = 2;
 
 pub struct CopyRequest {
     pub protected: Option<ObjectId>,
@@ -14,6 +22,59 @@ pub struct CopyRequest {
     pub destination: Location,
     pub cwd: PathBuf,
     pub ignore: Vec<String>,
+    pub retry_count: u32,
+}
+
+struct TransferLimits {
+    concurrency: usize,
+    retry_count: u32,
+}
+
+struct FileRetries {
+    limit: u32,
+    used: u32,
+    unknown: Option<OperationError>,
+}
+
+impl FileRetries {
+    fn available(&self) -> bool {
+        self.used < self.limit
+    }
+
+    async fn wait_for_next(
+        &mut self,
+        error: &OperationError,
+        cancel: &CancelContext,
+    ) -> Result<bool, OperationError> {
+        if !self.available() || !error.context.retryable {
+            return Ok(false);
+        }
+        let Some(until) = 1_u64
+            .checked_shl(self.used)
+            .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)))
+        else {
+            return Ok(false);
+        };
+        if error.outcome == OperationState::Unknown {
+            self.unknown = Some(error.clone());
+        }
+        self.used += 1;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => cancel.check("cp-retry").map(|()| false),
+            _ = tokio::time::sleep_until(until) => Ok(true),
+        }
+    }
+
+    fn finish_error(&self, mut error: OperationError) -> OperationError {
+        if let Some(previous) = &self.unknown {
+            error.outcome = OperationState::Unknown;
+            error.context.causes.push(format!(
+                "earlier attempt had an unknown outcome: {previous}"
+            ));
+        }
+        error
+    }
 }
 /// Frontends assemble these ports; this use case never resolves credentials or
 /// imports a store SDK/database implementation.
@@ -151,11 +212,29 @@ impl CopyEngine<'_> {
         observer: &dyn OperationObserver,
         cancel: &CancelContext,
     ) -> Result<CopySummary, OperationError> {
+        self.copy_many(std::slice::from_ref(request), plan, observer, cancel)
+            .await
+    }
+
+    pub async fn copy_many(
+        &self,
+        requests: &[CopyRequest],
+        plan: &mut dyn PlanStore,
+        observer: &dyn OperationObserver,
+        cancel: &CancelContext,
+    ) -> Result<CopySummary, OperationError> {
+        let Some(request) = requests.first() else {
+            return Err(OperationError::new(
+                ErrorKind::Input,
+                "cp-plan",
+                "copy sources are required",
+            ));
+        };
         let diagnostics = Diagnostics {
             observer,
             count: AtomicU64::new(0),
             ignored: AtomicU64::new(0),
-            direct: request.source.mode == SelectionMode::Exact,
+            direct: requests.len() == 1 && request.source.mode == SelectionMode::Exact,
             roots: [request.source.root.display(), request.destination.display()],
         };
         let mut index = AttachedIndex {
@@ -166,8 +245,9 @@ impl CopyEngine<'_> {
                 .failed(error.clone(), &request.source.root, &diagnostics, cancel)
                 .await;
         }
+        let index = Mutex::new(index);
         let mut result = self
-            .execute(request, plan, observer, &diagnostics, &mut index, cancel)
+            .execute(requests, plan, observer, &diagnostics, &index, cancel)
             .await;
         // The manifest is operation-local. Its removal never rolls back results.
         if result.is_err() {
@@ -219,133 +299,48 @@ impl CopyEngine<'_> {
     }
     async fn execute(
         &self,
-        request: &CopyRequest,
+        requests: &[CopyRequest],
         plan: &mut dyn PlanStore,
         observer: &dyn OperationObserver,
         warnings: &dyn WarningSink,
-        index: &mut AttachedIndex<'_>,
+        index: &Mutex<AttachedIndex<'_>>,
         cancel: &CancelContext,
     ) -> Result<CopySummary, OperationError> {
         cancel.check("cp-plan")?;
-        let destination_is_directory = if matches!(request.destination, Location::Local(_))
-            && request.source.mode == SelectionMode::Exact
-        {
-            match self.local_saver.probe(&request.destination, cancel).await? {
-                DestinationObservation::Existing(m) => m.kind == EntryKind::Directory,
-                DestinationObservation::Missing => false,
-            }
-        } else {
-            false
-        };
-        let layout = CopyLayout::new(
-            request.source.clone(),
-            request.destination.clone(),
-            destination_is_directory,
-            &request.cwd,
-            &request.ignore,
-        )?;
-        let loader = self.loader(&layout.source.root);
-        let mut cursor = loader
-            .enumerate(&layout.source, layout.source_filter(), cancel)
-            .await?;
-        let mut planned = 0u64;
-        while let Some(item) = cursor.next(cancel).await? {
-            cancel.check("cp-plan")?;
-            let entry = match item {
-                EnumerationItem::Skipped(w) => {
-                    let _ = ancillary(
-                        cancel,
-                        Duration::from_millis(100),
-                        Duration::from_secs(3),
-                        warnings.warn(w),
-                    )
-                    .await;
-                    continue;
-                }
-                EnumerationItem::Entry(m) => m,
-            };
-            let route = match layout.resolve(&entry.location, entry.kind)? {
-                Candidate::Skip(w) => {
-                    let _ = ancillary(
-                        cancel,
-                        Duration::from_millis(100),
-                        Duration::from_secs(3),
-                        warnings.warn(w),
-                    )
-                    .await;
-                    continue;
-                }
-                Candidate::OutsideSelection => continue,
-                Candidate::Copy(route) => route,
-            };
-            let source = route.source();
-            let destination = route.destination();
-            check_protected(&source, request.protected.as_ref())
-                .and_then(|_| check_protected(&destination, request.protected.as_ref()))
-                .map_err(|e| route_error(e, &source, &destination))?;
-            let metadata = loader
-                .stat(&source, cancel)
-                .await
-                .map_err(|e| route_error(e, &source, &destination))?;
-            if metadata.kind != EntryKind::File || metadata.size.is_none() {
+        let mut serial = false;
+        let mut total = 0;
+        let retry_count = requests[0].retry_count;
+        for request in requests {
+            if request.retry_count != retry_count {
                 return Err(OperationError::new(
-                    ErrorKind::Unsupported,
+                    ErrorKind::Input,
                     "cp-plan",
-                    "source is not an ordinary file with a known size",
-                )
-                .at(&source));
+                    "batch copies must share a retry count",
+                ));
             }
-            if matches!(
-                metadata.restore_state,
-                RestoreState::Archived | RestoreState::Restoring
-            ) {
-                return Err(OperationError::new(
-                    ErrorKind::Unavailable,
-                    "cp-plan",
-                    "source is archived or restoring",
-                )
-                .at(&source));
-            }
-            index.observed(metadata.clone(), warnings, cancel).await;
-            let observation = self
-                .saver(&destination)
-                .probe(&destination, cancel)
-                .await
-                .map_err(|e| route_error(e, &source, &destination))?;
-            if let DestinationObservation::Existing(meta) = &observation
-                && meta.kind != EntryKind::File
+            let destination_is_directory = if matches!(request.destination, Location::Local(_))
+                && request.source.mode == SelectionMode::Exact
             {
-                return Err(OperationError::new(
-                    ErrorKind::Unsupported,
-                    "cp-plan",
-                    "resolved destination is not an ordinary file",
-                )
-                .at(&destination));
-            }
-            // Reflect each completed observation, using the store results
-            // directly even if the optional index was disabled.
-            match &observation {
-                DestinationObservation::Existing(m) => {
-                    index.observed(*m.clone(), warnings, cancel).await
-                }
-                DestinationObservation::Missing => {
-                    index.missing(&destination, warnings, cancel).await
-                }
-            }
-            plan.append(
-                ResolvedCopy {
-                    route,
-                    source_metadata: metadata,
-                    destination_observation: observation,
-                },
-                cancel,
-            )
-            .await?;
-            planned = planned.checked_add(1).ok_or_else(|| {
-                OperationError::new(ErrorKind::Unsupported, "cp-plan", "target count overflow")
-            })?;
+                matches!(self.local_saver.probe(&request.destination, cancel).await?,
+                    DestinationObservation::Existing(meta) if meta.kind == EntryKind::Directory)
+            } else {
+                false
+            };
+            let layout = CopyLayout::new(
+                request.source.clone(),
+                request.destination.clone(),
+                destination_is_directory,
+                &request.cwd,
+                &request.ignore,
+            )?;
+            // Preserve enumeration order if a destination can overwrite a source.
+            serial |= layout.overlapping_s3_prefixes();
+            total += self
+                .prepare_plan(request, &layout, plan, index, warnings, cancel)
+                .await?;
         }
-        if planned == 0 {
+        if total == 0 {
+            cancel.plan_progress(total);
             return Err(OperationError::new(
                 ErrorKind::NotFound,
                 "cp-plan",
@@ -353,83 +348,432 @@ impl CopyEngine<'_> {
             ));
         }
         plan.seal(cancel).await?;
-        let mut summary = CopySummary::default();
-        while let Some(entry) = plan.next(cancel).await? {
-            cancel.check("cp-transfer")?;
-            let source = entry.route.source();
-            let destination = entry.route.destination();
-            let saved = async {
-                Ok::<_, OperationError>(match entry.route {
-                    CopyRoute::Remote { .. } => {
-                        self.remote_copy
-                            .copy(&entry.source_metadata, &destination, warnings, cancel)
-                            .await?
-                    }
-                    _ => {
-                        let mut opened = self.loader(&source).open(&source, cancel).await?;
-                        index
-                            .observed(opened.metadata.clone(), warnings, cancel)
-                            .await;
-                        let mut session = self
-                            .saver(&destination)
-                            .begin(&destination, &opened.metadata, cancel)
-                            .await?;
-                        stream_to_session(&mut opened.body, session.as_mut(), warnings, cancel)
-                            .await?
-                    }
-                })
-            }
+        cancel.plan_progress(total);
+        let limits = TransferLimits {
+            concurrency: if serial { 1 } else { COPY_TRANSFER_CONCURRENCY },
+            retry_count,
+        };
+        self.transfer_plan(plan, observer, warnings, index, cancel, limits)
             .await
+    }
+
+    async fn prepare_plan(
+        &self,
+        request: &CopyRequest,
+        layout: &CopyLayout,
+        plan: &mut dyn PlanStore,
+        index: &Mutex<AttachedIndex<'_>>,
+        warnings: &dyn WarningSink,
+        cancel: &CancelContext,
+    ) -> Result<u64, OperationError> {
+        // Exact S3 sources have no list phase. Resolve their key directly so
+        // the source HEAD participates in that file's retry budget.
+        let exact_s3 = layout.source.mode == SelectionMode::Exact
+            && matches!(layout.source.root, Location::Remote(_));
+        let cursor = if exact_s3 {
+            None
+        } else {
+            Some(
+                self.loader(&layout.source.root)
+                    .enumerate(&layout.source, layout.source_filter(), cancel)
+                    .await?,
+            )
+        };
+        let routes = stream::try_unfold(
+            (cursor, exact_s3.then_some(&layout.source.root)),
+            |(mut cursor, mut exact)| async move {
+                loop {
+                    cancel.check("cp-plan")?;
+                    let candidate = if let Some(source) = exact.take() {
+                        layout.resolve(source, EntryKind::File)?
+                    } else if let Some(cursor) = cursor.as_mut() {
+                        match cursor.next(cancel).await? {
+                            None => return Ok(None),
+                            Some(EnumerationItem::Skipped(warning)) => Candidate::Skip(warning),
+                            Some(EnumerationItem::Entry(meta)) => {
+                                layout.resolve(&meta.location, meta.kind)?
+                            }
+                        }
+                    } else {
+                        return Ok(None);
+                    };
+                    let warning = match candidate {
+                        Candidate::Copy(route) => return Ok(Some((route, (cursor, exact)))),
+                        Candidate::Skip(warning) => warning,
+                        Candidate::OutsideSelection => continue,
+                    };
+                    let _ = ancillary(
+                        cancel,
+                        Duration::from_millis(100),
+                        Duration::from_secs(3),
+                        warnings.warn(warning),
+                    )
+                    .await;
+                }
+            },
+        );
+        // Leave one completed item between the observers and the disk writer.
+        // The observer can refill its request window while SQLite writes.
+        let (sender, mut receiver) = mpsc::channel::<ResolvedCopy>(1);
+        let observe = async {
+            let mut entries = pin!(
+                routes
+                    .map_ok(|route| self.probe_route(route, request, cancel))
+                    .try_buffer_unordered(if layout.overlapping_s3_prefixes() {
+                        1
+                    } else {
+                        COPY_PREFLIGHT_CONCURRENCY
+                    })
+            );
+            while let Some(entry) = entries.try_next().await? {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return cancel.check("cp-plan"),
+                    result = sender.send(entry) => result.expect("plan writer is running"),
+                }
+            }
+            drop(sender);
+            Ok::<(), OperationError>(())
+        };
+        let write_plan = async {
+            let mut entries = 0;
+            while let Some(entry) = receiver.recv().await {
+                if matches!(entry.source_metadata.location, Location::Remote(_)) {
+                    index
+                        .lock()
+                        .await
+                        .observed(entry.source_metadata.clone(), warnings, cancel)
+                        .await;
+                }
+                match &entry.destination_observation {
+                    DestinationObservation::Existing(meta) => {
+                        index
+                            .lock()
+                            .await
+                            .observed(*meta.clone(), warnings, cancel)
+                            .await;
+                    }
+                    DestinationObservation::Missing => {
+                        index
+                            .lock()
+                            .await
+                            .missing(&entry.route.destination(), warnings, cancel)
+                            .await;
+                    }
+                }
+                plan.append(entry, cancel).await?;
+                entries += 1;
+            }
+            Ok::<_, OperationError>(entries)
+        };
+        let ((), entries) = tokio::try_join!(observe, write_plan)?;
+        Ok(entries)
+    }
+
+    async fn probe_route(
+        &self,
+        route: CopyRoute,
+        request: &CopyRequest,
+        cancel: &CancelContext,
+    ) -> Result<ResolvedCopy, OperationError> {
+        let source = route.source();
+        let destination = route.destination();
+        check_protected(&source, request.protected.as_ref())
+            .and_then(|_| check_protected(&destination, request.protected.as_ref()))
             .map_err(|e| route_error(e, &source, &destination))?;
-            // Publish confirmed success to the index before output. Failures in
-            // either ancillary index request must not conceal a completed copy.
-            if matches!(destination, Location::Remote(_)) && index.port.is_some() {
-                if let Some(observed) = saved.observed {
-                    index.observed(*observed, warnings, cancel).await;
-                } else {
-                    let bounded = CancelContext::new().with_deadline(
-                        cancel.ancillary_deadline(Duration::from_secs(3), Duration::from_secs(3)),
-                    );
-                    match self.remote_loader.stat(&destination, &bounded).await {
-                        Ok(meta) => index.observed(meta, warnings, cancel).await,
-                        Err(e) => index.failed(e, &destination, warnings, cancel).await,
+        let mut retries = FileRetries {
+            limit: request.retry_count,
+            used: 0,
+            unknown: None,
+        };
+        loop {
+            match self.probe_file(&source, &destination, cancel).await {
+                Ok((source_metadata, destination_observation)) => {
+                    return Ok(ResolvedCopy {
+                        route,
+                        source_metadata,
+                        destination_observation,
+                        retries_used: retries.used,
+                    });
+                }
+                Err(error) => {
+                    if !retries.wait_for_next(&error, cancel).await? {
+                        return Err(route_error(error, &source, &destination));
                     }
                 }
             }
-            summary.files = summary.files.checked_add(1).ok_or_else(|| {
-                OperationError::new(ErrorKind::Unsupported, "cp-summary", "file count overflow")
-            })?;
-            summary.bytes = summary.bytes.checked_add(saved.bytes).ok_or_else(|| {
-                OperationError::new(ErrorKind::Unsupported, "cp-summary", "byte count overflow")
-            })?;
-            let outcome = CopyOutcome {
-                source,
-                destination,
-                bytes: saved.bytes,
-                verification: saved.verification,
-            };
-            // Deliver a confirmed success even when cancellation arrived just
-            // after the store committed it. Stop before starting the next file.
-            ancillary(
-                cancel,
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                observer.copied(outcome),
-            )
-            .await
-            .ok_or_else(|| {
-                OperationError::new(
-                    if cancel.is_cancelled() {
-                        ErrorKind::Cancelled
-                    } else {
-                        ErrorKind::Io
-                    },
-                    "cp-observer",
-                    "result delivery exceeded five seconds",
-                )
-            })??;
         }
+    }
+
+    async fn probe_file(
+        &self,
+        source: &Location,
+        destination: &Location,
+        cancel: &CancelContext,
+    ) -> Result<(ObjectMetadata, DestinationObservation), OperationError> {
+        let metadata = self.loader(source).stat(source, cancel).await?;
+        if metadata.kind != EntryKind::File || metadata.size.is_none() {
+            return Err(OperationError::new(
+                ErrorKind::Unsupported,
+                "cp-plan",
+                "source is not an ordinary file with a known size",
+            )
+            .at(source));
+        }
+        if matches!(
+            metadata.restore_state,
+            RestoreState::Archived | RestoreState::Restoring
+        ) {
+            return Err(OperationError::new(
+                ErrorKind::Unavailable,
+                "cp-plan",
+                "source is archived or restoring",
+            )
+            .at(source));
+        }
+        let observation = self.saver(destination).probe(destination, cancel).await?;
+        if let DestinationObservation::Existing(meta) = &observation
+            && meta.kind != EntryKind::File
+        {
+            return Err(OperationError::new(
+                ErrorKind::Unsupported,
+                "cp-plan",
+                "resolved destination is not an ordinary file",
+            )
+            .at(destination));
+        }
+        Ok((metadata, observation))
+    }
+
+    async fn transfer_plan(
+        &self,
+        plan: &mut dyn PlanStore,
+        observer: &dyn OperationObserver,
+        warnings: &dyn WarningSink,
+        index: &Mutex<AttachedIndex<'_>>,
+        cancel: &CancelContext,
+        limits: TransferLimits,
+    ) -> Result<CopySummary, OperationError> {
+        let work = &cancel.stop_copy_on_failure();
+        let entries = stream::try_unfold(plan, |plan| async move {
+            work.check("cp-transfer")?;
+            Ok(plan.next(work).await?.map(|entry| (entry, plan)))
+        });
+        let mut transfers = pin!(
+            entries
+                .map(|entry| async move {
+                    let result = match entry {
+                        Ok(entry) => {
+                            self.transfer_file(
+                                entry,
+                                observer,
+                                warnings,
+                                index,
+                                work,
+                                limits.retry_count,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = &result {
+                        work.record_error(error);
+                    }
+                    result
+                })
+                .buffer_unordered(limits.concurrency)
+        );
+        let mut summary = CopySummary::default();
+        let mut additional_unknown = Vec::new();
+        // Keep polling active transfers after a failure so adapters can settle
+        // issued requests, clean up multipart state and report committed files.
+        while let Some(result) = transfers.next().await {
+            match result {
+                Ok(bytes) => {
+                    let totals = summary
+                        .files
+                        .checked_add(1)
+                        .zip(summary.bytes.checked_add(bytes));
+                    if let Some((files, bytes)) = totals {
+                        summary.files = files;
+                        summary.bytes = bytes;
+                    } else {
+                        work.record_error(&OperationError::new(
+                            ErrorKind::Unsupported,
+                            "cp-summary",
+                            "copy counters overflowed",
+                        ));
+                    }
+                }
+                Err(error) if error.outcome == OperationState::Unknown => {
+                    additional_unknown.push(error);
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(mut error) = work.copy_failure() {
+            for unknown in additional_unknown {
+                if unknown.context.destination_uri == error.context.destination_uri {
+                    if error.outcome != OperationState::Unknown {
+                        error.outcome = OperationState::Unknown;
+                        error.context.causes.extend(unknown.context.causes);
+                    }
+                } else {
+                    let uri = unknown
+                        .context
+                        .destination_uri
+                        .as_deref()
+                        .unwrap_or("unknown destination");
+                    error
+                        .context
+                        .causes
+                        .push(format!("{uri}: outcome=Unknown: {unknown}"));
+                }
+            }
+            return Err(error);
+        }
+        cancel.check("cp-transfer")?;
         Ok(summary)
+    }
+
+    async fn transfer_file(
+        &self,
+        entry: ResolvedCopy,
+        observer: &dyn OperationObserver,
+        warnings: &dyn WarningSink,
+        index: &Mutex<AttachedIndex<'_>>,
+        work: &CancelContext,
+        retry_count: u32,
+    ) -> Result<u64, OperationError> {
+        let source = entry.route.source();
+        let destination = entry.route.destination();
+        let cancel = &work.for_copy_route(&source, &destination);
+        cancel.check("cp-transfer")?;
+        let file = cancel.file_progress(
+            FileAction::Copy,
+            &source,
+            Some(&destination),
+            entry.source_metadata.size,
+        );
+        let mut retries = FileRetries {
+            limit: retry_count,
+            used: entry.retries_used,
+            unknown: None,
+        };
+        let saved = loop {
+            let attempt = if retries.available() {
+                cancel.for_retry_attempt()
+            } else {
+                cancel.clone()
+            }
+            .observe_transfer(&file);
+            match self
+                .transfer_body(&entry, &source, &destination, index, warnings, &attempt)
+                .await
+            {
+                Ok(saved) => break saved,
+                Err(error) => {
+                    if error.context.retryable && retries.available() {
+                        attempt.retrying_transfer();
+                    }
+                    let error = match retries.wait_for_next(&error, cancel).await {
+                        Ok(true) => continue,
+                        Ok(false) => error,
+                        Err(interrupted) => interrupted,
+                    };
+                    return Err(route_error(
+                        retries.finish_error(error),
+                        &source,
+                        &destination,
+                    ));
+                }
+            }
+        };
+
+        file.complete(Some(saved.bytes));
+        // Read back a confirmed write independently of the file stop signal.
+        // Index operations are serialized, and the network read holds no lock.
+        let observe_destination =
+            matches!(destination, Location::Remote(_)) && index.lock().await.port.is_some();
+        if observe_destination {
+            if let Some(observed) = saved.observed {
+                index
+                    .lock()
+                    .await
+                    .observed(*observed, warnings, cancel)
+                    .await;
+            } else {
+                let bounded = CancelContext::new().with_deadline(
+                    cancel.ancillary_deadline(Duration::from_secs(3), Duration::from_secs(3)),
+                );
+                let observation = self.remote_loader.stat(&destination, &bounded).await;
+                let mut index = index.lock().await;
+                match observation {
+                    Ok(meta) => index.observed(meta, warnings, cancel).await,
+                    Err(error) if index.port.is_some() => {
+                        index.failed(error, &destination, warnings, cancel).await;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        let outcome = CopyOutcome {
+            source,
+            destination,
+            bytes: saved.bytes,
+            verification: saved.verification,
+        };
+        ancillary(
+            cancel,
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+            observer.copied(outcome),
+        )
+        .await
+        .ok_or_else(|| {
+            OperationError::new(
+                if cancel.is_cancelled() {
+                    ErrorKind::Cancelled
+                } else {
+                    ErrorKind::Io
+                },
+                "cp-observer",
+                "result delivery exceeded five seconds",
+            )
+        })??;
+        Ok(saved.bytes)
+    }
+
+    async fn transfer_body(
+        &self,
+        entry: &ResolvedCopy,
+        source: &Location,
+        destination: &Location,
+        index: &Mutex<AttachedIndex<'_>>,
+        warnings: &dyn WarningSink,
+        cancel: &CancelContext,
+    ) -> Result<SaveOutcome, OperationError> {
+        cancel.check("cp-transfer")?;
+        if matches!(entry.route, CopyRoute::Remote { .. }) {
+            return self
+                .remote_copy
+                .copy(&entry.source_metadata, destination, warnings, cancel)
+                .await;
+        }
+        let mut opened = self.loader(source).open(source, cancel).await?;
+        if matches!(source, Location::Remote(_)) {
+            index
+                .lock()
+                .await
+                .observed(opened.metadata.clone(), warnings, cancel)
+                .await;
+        }
+        let mut session = self
+            .saver(destination)
+            .begin(destination, &opened.metadata, cancel)
+            .await?;
+        stream_to_session(&mut opened.body, session.as_mut(), warnings, cancel).await
     }
 }
 

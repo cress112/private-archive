@@ -113,7 +113,7 @@ impl ObjectPlan for DiskObjects {
                     return Err(error("manifest sealed"));
                 }
                 let db=w.db.as_ref().unwrap();
-                let old:Option<String>=db.query_row("SELECT record FROM objects WHERE namespace=?1 AND scheme=?2 AND authority=?3 AND object_key=?4",params![id.namespace,id.scheme,id.authority,id.key.as_bytes()],|r| r.get(0)).optional().map_err(error)?;
+                let old:Option<String>=db.query_row("SELECT record FROM objects WHERE namespace=?1 AND scheme=?2 AND authority=?3 AND object_key=?4",params![id.namespace,id.scheme.as_str(),id.authority,id.key.as_bytes()],|r| r.get(0)).optional().map_err(error)?;
                 let inserted=old.is_none();
                 let mut bytes=w.known_bytes;
                 let mut unknown=w.unknown_sizes;
@@ -122,7 +122,7 @@ impl ObjectPlan for DiskObjects {
                     if let Some(n)=old.metadata.size {bytes=bytes.checked_sub(n).ok_or_else(|| error("inconsistent size total"))?;} else {unknown=unknown.checked_sub(1).ok_or_else(|| error("inconsistent unknown count"))?;}
                 }
                 if let Some(n)=object.metadata.size {bytes=bytes.checked_add(n).ok_or_else(|| error("target size overflow"))?;} else {unknown+=1;}
-                db.execute("INSERT INTO objects VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(namespace,scheme,authority,object_key) DO UPDATE SET record=excluded.record",params![id.namespace,id.scheme,id.authority,id.key.as_bytes(),order,record]).map_err(error)?;
+                db.execute("INSERT INTO objects VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(namespace,scheme,authority,object_key) DO UPDATE SET record=excluded.record",params![id.namespace,id.scheme.as_str(),id.authority,id.key.as_bytes(),order,record]).map_err(error)?;
                 if inserted {w.summary.objects=w.summary.objects.checked_add(1).ok_or_else(|| error("target count overflow"))?;}
                 w.known_bytes=bytes;w.unknown_sizes=unknown;
                 w.summary.total_bytes=(unknown==0).then_some(bytes);
@@ -172,7 +172,7 @@ impl ObjectPlan for DiskObjects {
             let id = id.clone();
             self.call(move |w| {
                 if !w.sealed { return Err(error("manifest must be sealed")); }
-                let changed = w.db.as_ref().unwrap().execute("UPDATE objects SET record=?5 WHERE namespace=?1 AND scheme=?2 AND authority=?3 AND object_key=?4",params![id.namespace,id.scheme,id.authority,id.key.as_bytes(),record]).map_err(error)?;
+                let changed = w.db.as_ref().unwrap().execute("UPDATE objects SET record=?5 WHERE namespace=?1 AND scheme=?2 AND authority=?3 AND object_key=?4",params![id.namespace,id.scheme.as_str(),id.authority,id.key.as_bytes(),record]).map_err(error)?;
                 if changed != 1 { return Err(error("replacement target not found")); } Ok(())
             }).await
         })

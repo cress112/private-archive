@@ -2,7 +2,7 @@
 
 ## 状態
 
-要件の正本は [REQUIREMENTS.md](REQUIREMENTS.md)。2026-11-15の合意をもとにP0-02・P0-03を確定し、2026-11-16にPhase 1の全15タスクを完了した。共通設定・対象解決・3方向コピー・SQLite・独立manifest・属性・共通取消予算・実CLI・Terraform・外部認証ラッパーを実装済み。Dockerの256MiB/1GiB/4GiB受入と100GB相当の本文なし制御経路検証が成功した。詳細は [Phase 1検証](../PHASE1_VALIDATION.md)。2026-11-22に残る要件・D-01〜12・タスクレビューを完了した。Phase 2・3の具体方式は[実装設計](PHASE2_3_DESIGN.md)を正本とし、実装・実動作検証はこれから行う。
+要件の正本は [REQUIREMENTS.md](REQUIREMENTS.md)。2026-11-15の合意をもとにP0-02・P0-03を確定し、2026-11-16にPhase 1の全15タスクを完了した。共通設定・対象解決・3方向コピー・SQLite・独立manifest・属性・共通取消予算・実CLI・Terraform・外部認証ラッパーを実装済み。Dockerの256MiB/1GiB/4GiB受入と100GB相当の本文なし制御経路検証が成功した。詳細は [Phase 1検証](PHASE1_VALIDATION.md)。2026-11-22に残る要件・D-01〜12・タスクレビューを完了した。Phase 2・3の具体方式は[実装設計](PHASE2_3_DESIGN.md)を正本とし、実装・実動作検証はこれから行う。
 P0-02の正本は本書の「Phase 1の境界と契約」、P0-03の詳細は [index設計](index/DESIGN.md)、P0-04の詳細は [転送・検証計画](TRANSFER_VALIDATION.md) とする。後半の段階的検討メモは当時の記録を含む。Phase 2・GUIの現行の具体方式は上記実装設計を優先する。
 
 ## 確定した構成方針
@@ -273,7 +273,7 @@ CLIは事前に `--auto-approve` と標準入力の端末判定を行う。auto-
 pure Rust自体は必須ではなく、設定・インデックスを移行し、CLIを対象向けに再ビルドすれば追加の実行時依存なしで動くことを要件とする。
 静的に取り込むC等のコードも候補になりうる。DBはbundled SQLiteを採用する。S3のTLSはrustlsを使い、暗号実装をビルド時に取り込む構成とし、P1-04で実際のリンク依存を確認する。
 OS標準の共有ライブラリ・ランタイムへのリンクは許容する。CLIの対象は現在のx86_64 macOSとDockerエミュレーションのLinux ARM64を実行検証、ARM macOSを互換性調査とする（2026-11-20）。Linux ARM64はDebian系glibc環境でnativeビルドし、検証用DockerへOS標準ライブラリと必要なGUI依存を含める。DB/TLSは既存のbundled SQLite/rustlsを維持する。
-一覧専用GUIおよび将来のGUI拡張のプラットフォーム依存はコアから隔離する。GUIも現在のx86_64 macOSと将来のARM macOS・ARM Linuxへの移行を対象とする。Slintのバックエンド・レンダラはD-08でWinit＋CPU描画と確定。ウィンドウ環境・採用版/features・実行時依存を具体化する。今回の受入は現在Mac実動作とDocker Linux ARM64の起動・描画・基本操作、ARM Macは公式資料と採用依存関係の互換性調査とする。ARM Mac実機・クロスビルドは必須にしない。基盤の予備確認は [移植性検証](../PORTABILITY_VALIDATION.md) を参照。
+一覧専用GUIおよび将来のGUI拡張のプラットフォーム依存はコアから隔離する。GUIも現在のx86_64 macOSと将来のARM macOS・ARM Linuxへの移行を対象とする。Slintのバックエンド・レンダラはD-08でWinit＋CPU描画と確定。ウィンドウ環境・採用版/features・実行時依存を具体化する。今回の受入は現在Mac実動作とDocker Linux ARM64の起動・描画・基本操作、ARM Macは公式資料と採用依存関係の互換性調査とする。ARM Mac実機・クロスビルドは必須にしない。基盤の予備確認は [移植性検証](PORTABILITY_VALIDATION.md) を参照。
 
 ## AWS認証の現状と設計上の保留
 
@@ -315,8 +315,8 @@ P2-01/P3-01の利用者契約、D-01〜12、P2-02/P3-02の[詳細設計](PHASE2_
 - SQLiteのWALは複数readerとwriterを同時に扱えるが、writerは同時に1つ。WAL等を伴う稼働中DBのmainファイルだけを無条件にコピーしてS3へ保存する構成にせず、整合したスナップショットの生成をadapterの責務として検討する。[WAL](https://sqlite.org/wal.html)、[Backup API](https://sqlite.org/backup.html)
 - redb 4.6.0の公式APIにはExclusiveWriter・SingleWriter・MultiWriterがあり、Linux・Apple等で複数プロセスに対応する。既定のExclusiveWriterのままでは別プロセスを排除するため、同時実行の要件を満たすモードとバージョンを確認する。古い情報だけで「redbは複数プロセス非対応」とは判断しない。[ConcurrencyMode](https://docs.rs/redb/4.6.0/redb/enum.ConcurrencyMode.html)
 - DB内部の短い排他・snapshotと、実データ操作全体の排他・状態管理は別物として扱う。後者を新たな必須機能にしない。
-- S3 LIST・multipart・SDKリトライ・IAM等の外部制約は [全体要件の追加調査](REQUIREMENTS.md) に記載した。具体的な実装方式は確定設計と[S3 adapter検証記録](../S3_ADAPTER_VALIDATION.md)を参照。
+- S3 LIST・multipart・SDKリトライ・IAM等の外部制約は [全体要件の追加調査](REQUIREMENTS.md) に記載した。具体的な実装方式は確定設計と[S3 adapter検証記録](S3_ADAPTER_VALIDATION.md)を参照。
 
 ## 最終AWS検証（2026-11-22、D-10〜12確定）
 
-[最終AWS検証計画](../FINAL_AWS_VALIDATION_PLAN.md)に従い、Deep Archiveの小さい1個を復元後の取得まで確認する。実施はP3-11のみ・追加費用合計1 USD以下。バケット名はcress-archived-dataとし、利用不能なら停止して再考する。試験後はバケット内を空にし、バケット・ロール・ユーザと同じ運用IaC/stateを残す。現在は計画作成だけで、AWS操作は行っていない。
+[最終AWS検証計画](FINAL_AWS_VALIDATION_PLAN.md)に従い、Deep Archiveの小さい1個を復元後の取得まで確認する。実施はP3-11のみ・追加費用合計1 USD以下。バケット名はcress-archived-dataとし、利用不能なら停止して再考する。試験後はバケット内を空にし、バケット・ロール・ユーザと同じ運用IaC/stateを残す。現在は計画作成だけで、AWS操作は行っていない。

@@ -29,6 +29,15 @@ pub trait RemoveObserver: WarningSink {
         summary: ObjectPlanSummary,
         cancel: &'a CancelContext,
     ) -> PortFuture<'a, bool>;
+    fn confirm_multiple<'a>(
+        &'a self,
+        root: Location,
+        _additional: &'a [Selection],
+        summary: ObjectPlanSummary,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, bool> {
+        self.confirm(root, summary, cancel)
+    }
     fn removed<'a>(&'a self, location: Location) -> PortFuture<'a, ()>;
     fn finished<'a>(&'a self, _summary: RemoveSummary) -> PortFuture<'a, ()> {
         Box::pin(async { Ok(()) })
@@ -39,6 +48,11 @@ pub struct RemoveEngine<'a> {
     pub remote: &'a dyn RemoteRemove,
     pub index: Result<&'a dyn IndexWrite, OperationError>,
 }
+struct RemoveProgress<'a> {
+    index: Option<&'a dyn IndexWrite>,
+    summary: RemoveSummary,
+}
+
 fn error(kind: ErrorKind, message: &str) -> OperationError {
     OperationError::new(kind, "rm", message)
 }
@@ -50,14 +64,28 @@ impl RemoveEngine<'_> {
         observer: &dyn RemoveObserver,
         cancel: &CancelContext,
     ) -> Result<RemoveSummary, OperationError> {
-        let mut summary = RemoveSummary::default();
-        let mut index = self.index.clone().ok();
+        self.remove_many(request, &[], plan, observer, cancel).await
+    }
+
+    pub async fn remove_many(
+        &self,
+        request: &RemoveRequest,
+        additional: &[Selection],
+        plan: &mut dyn ObjectPlan,
+        observer: &dyn RemoveObserver,
+        cancel: &CancelContext,
+    ) -> Result<RemoveSummary, OperationError> {
+        let mut progress = RemoveProgress {
+            index: self.index.as_ref().ok().copied(),
+            summary: RemoveSummary::default(),
+        };
         if let Err(e) = &self.index {
             index_warning(e, observer, cancel).await;
         }
         let result = self
-            .run(request, plan, observer, cancel, &mut index, &mut summary)
+            .run(request, additional, plan, observer, cancel, &mut progress)
             .await;
+        let summary = progress.summary;
         if result.is_err() {
             cancel.record_failure();
         }
@@ -95,14 +123,88 @@ impl RemoveEngine<'_> {
     async fn run(
         &self,
         request: &RemoveRequest,
+        additional: &[Selection],
         plan: &mut dyn ObjectPlan,
         observer: &dyn RemoveObserver,
         cancel: &CancelContext,
-        index: &mut Option<&dyn IndexWrite>,
-        summary: &mut RemoveSummary,
+        progress: &mut RemoveProgress<'_>,
     ) -> Result<(), OperationError> {
         cancel.check("rm")?;
-        let selection = &request.selection;
+        for target in std::iter::once(&request.selection)
+            .chain(additional)
+            .enumerate()
+        {
+            self.collect(request, target, plan, observer, cancel, progress)
+                .await?;
+        }
+        let targets = plan.seal(cancel).await?;
+        cancel.plan_progress(targets.objects);
+        if targets.objects == 0 {
+            return Err(error(
+                ErrorKind::NotFound,
+                "no targets after selection and ignore",
+            ));
+        }
+        if !request.auto_approve
+            && !observer
+                .confirm_multiple(request.selection.root.clone(), additional, targets, cancel)
+                .await?
+        {
+            return Err(error(
+                ErrorKind::Io,
+                "confirmation declined or input ended; nothing deleted",
+            ));
+        }
+        cancel.check("rm")?;
+        while let Some(object) = plan.next(cancel).await? {
+            cancel.check("rm")?;
+            let location = object.metadata.location;
+            let Location::Remote(id) = &location else {
+                return Err(error(
+                    ErrorKind::Integrity,
+                    "manifest returned a local target",
+                ));
+            };
+            let file = cancel.file_progress(FileAction::Remove, &location, None, None);
+            self.remote.remove(id, cancel).await?;
+            file.complete(None);
+            progress.summary.removed += 1;
+            if let Some(port) = progress.index {
+                let result = ancillary(
+                    cancel,
+                    Duration::from_secs(3),
+                    Duration::from_secs(3),
+                    port.remove(id),
+                )
+                .await
+                .unwrap_or_else(|| Err(error(ErrorKind::Unavailable, "index removal timed out")));
+                if let Err(e) = result {
+                    progress.index = None;
+                    index_warning(&e, observer, cancel).await;
+                }
+            }
+            ancillary(
+                cancel,
+                Duration::from_secs(5),
+                Duration::from_secs(3),
+                observer.removed(location),
+            )
+            .await
+            .ok_or_else(|| error(ErrorKind::Io, "result delivery timed out"))??;
+        }
+        Ok(())
+    }
+
+    async fn collect(
+        &self,
+        request: &RemoveRequest,
+        target: (usize, &Selection),
+        plan: &mut dyn ObjectPlan,
+        observer: &dyn RemoveObserver,
+        cancel: &CancelContext,
+        progress: &mut RemoveProgress<'_>,
+    ) -> Result<(), OperationError> {
+        let (order, selection) = target;
         if !matches!(&selection.root,Location::Remote(id) if selection.mode==SelectionMode::Descendants || !id.key.is_empty())
         {
             return Err(error(
@@ -113,20 +215,18 @@ impl RemoveEngine<'_> {
         let ignore = IgnoreFilter::new(selection.ignore_base.clone(), &request.ignore)?;
         let direct = selection.mode == SelectionMode::Exact;
         if direct && ignore.is_ignored(&selection.root, false)? {
-            summary.ignored = 1;
+            progress.summary.ignored += 1;
             ignored(observer, &selection.root, direct, cancel).await;
-            return Err(error(
-                ErrorKind::NotFound,
-                "no targets after selection and ignore",
-            ));
+            return Ok(());
         }
         let mut cursor = self.loader.enumerate(selection, &ignore, cancel).await?;
+        let mut saw_direct = false;
         while let Some(item) = cursor.next(cancel).await? {
             cancel.check("rm")?;
             let meta = match item {
                 EnumerationItem::Entry(m) => m,
                 EnumerationItem::Skipped(w) if w.category == WarningCategory::Ignored => {
-                    summary.ignored += 1;
+                    progress.summary.ignored += 1;
                     let _ = ancillary(
                         cancel,
                         Duration::from_millis(100),
@@ -150,18 +250,19 @@ impl RemoveEngine<'_> {
                 ));
             }
             if ignore.is_ignored(&meta.location, false)? {
-                summary.ignored += 1;
+                progress.summary.ignored += 1;
                 ignored(observer, &meta.location, direct, cancel).await;
                 continue;
             }
-            if direct && summary.resolved > 0 {
+            if direct && saw_direct {
                 return Err(error(
                     ErrorKind::Integrity,
                     "exact lookup returned multiple objects",
                 ));
             }
+            saw_direct = direct;
             check_protected(&meta.location, request.protected.as_ref())?;
-            if let Some(port) = *index {
+            if let Some(port) = progress.index {
                 let patch = if direct {
                     MetadataPatch::full(*meta.clone())
                 } else {
@@ -176,13 +277,13 @@ impl RemoveEngine<'_> {
                 .await
                 .unwrap_or_else(|| Err(error(ErrorKind::Unavailable, "index update timed out")));
                 if let Err(e) = result {
-                    *index = None;
+                    progress.index = None;
                     index_warning(&e, observer, cancel).await;
                 }
             }
             if plan
                 .append(
-                    0,
+                    order as u64,
                     PlannedObject {
                         metadata: *meta,
                         full_observation: direct,
@@ -191,60 +292,8 @@ impl RemoveEngine<'_> {
                 )
                 .await?
             {
-                summary.resolved += 1;
+                progress.summary.resolved += 1;
             }
-        }
-        let targets = plan.seal(cancel).await?;
-        if targets.objects == 0 {
-            return Err(error(
-                ErrorKind::NotFound,
-                "no targets after selection and ignore",
-            ));
-        }
-        if !request.auto_approve
-            && !observer
-                .confirm(selection.root.clone(), targets, cancel)
-                .await?
-        {
-            return Err(error(
-                ErrorKind::Io,
-                "confirmation declined or input ended; nothing deleted",
-            ));
-        }
-        cancel.check("rm")?;
-        while let Some(object) = plan.next(cancel).await? {
-            cancel.check("rm")?;
-            let location = object.metadata.location;
-            let Location::Remote(id) = &location else {
-                return Err(error(
-                    ErrorKind::Integrity,
-                    "manifest returned a local target",
-                ));
-            };
-            self.remote.remove(id, cancel).await?;
-            summary.removed += 1;
-            if let Some(port) = *index {
-                let result = ancillary(
-                    cancel,
-                    Duration::from_secs(3),
-                    Duration::from_secs(3),
-                    port.remove(id),
-                )
-                .await
-                .unwrap_or_else(|| Err(error(ErrorKind::Unavailable, "index removal timed out")));
-                if let Err(e) = result {
-                    *index = None;
-                    index_warning(&e, observer, cancel).await;
-                }
-            }
-            ancillary(
-                cancel,
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                observer.removed(location),
-            )
-            .await
-            .ok_or_else(|| error(ErrorKind::Io, "result delivery timed out"))??;
         }
         Ok(())
     }

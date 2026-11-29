@@ -1,4 +1,5 @@
-use crate::{IgnoreFilter, Selection};
+use crate::progress::{FileAction, FilePhase, FileProgress, Progress, TransferProgress};
+use crate::{IgnoreFilter, RemoteActivity, Selection};
 use archive_domain::{ErrorKind, Location, ObjectMetadata, OperationError, Warning};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::{io::AsyncRead, sync::watch, time::Instant};
@@ -7,12 +8,18 @@ pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, OperationErro
 pub type BodyReader = Pin<Box<dyn AsyncRead + Send>>;
 pub const LOCAL_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// Shared cancellation with an optional deadline. No per-file tasks are spawned.
+/// Shared cancellation with an optional deadline.
 #[derive(Debug, Clone)]
 pub struct CancelContext {
     signal: Arc<watch::Sender<Option<Instant>>>,
     deadline: Option<Instant>,
     failure_time: Arc<std::sync::Mutex<Option<Instant>>>,
+    attempt_failure_time: Option<Arc<std::sync::Mutex<Option<Instant>>>>,
+    copy_failure: Option<Arc<watch::Sender<Option<OperationError>>>>,
+    copy_route: Option<Arc<(String, String)>>,
+    progress: Option<Arc<Progress>>,
+    remote_activity: Option<Arc<RemoteActivity>>,
+    transfer_progress: Option<TransferProgress>,
 }
 impl Default for CancelContext {
     fn default() -> Self {
@@ -25,17 +32,126 @@ impl CancelContext {
             signal: Arc::new(watch::channel(None).0),
             deadline: None,
             failure_time: Arc::new(std::sync::Mutex::new(None)),
+            attempt_failure_time: None,
+            copy_failure: None,
+            copy_route: None,
+            progress: None,
+            remote_activity: None,
+            transfer_progress: None,
+        }
+    }
+    pub fn with_progress(mut self, progress: Arc<Progress>) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+    pub fn progress(&self) -> Option<&Progress> {
+        self.progress.as_deref()
+    }
+    pub fn with_remote_activity(mut self, activity: Arc<RemoteActivity>) -> Self {
+        self.remote_activity = Some(activity);
+        self
+    }
+    pub fn remote_activity(&self) -> Option<&Arc<RemoteActivity>> {
+        self.remote_activity.as_ref()
+    }
+    pub(crate) fn plan_progress(&self, total: u64) {
+        if let Some(progress) = self.progress() {
+            progress.planned(total);
+        }
+    }
+    pub(crate) fn file_progress(
+        &self,
+        action: FileAction,
+        source: &Location,
+        destination: Option<&Location>,
+        size: Option<u64>,
+    ) -> FileProgress {
+        self.progress
+            .as_ref()
+            .map_or_else(FileProgress::default, |progress| {
+                progress.start(action, source, destination, size)
+            })
+    }
+    pub(crate) fn observe_transfer(mut self, file: &FileProgress) -> Self {
+        self.transfer_progress = file.attempt();
+        self
+    }
+    pub fn transfer_bytes(&self, bytes: u64) {
+        self.transfer_phase(FilePhase::Transferring, bytes);
+    }
+    pub fn sent_bytes(&self, bytes: u64) {
+        if let Some(progress) = &self.transfer_progress {
+            progress.sent(bytes);
+        }
+    }
+    pub fn verifying_transfer(&self) {
+        self.transfer_phase(FilePhase::Verifying, 0);
+    }
+    pub(crate) fn retrying_transfer(&self) {
+        self.transfer_phase(FilePhase::Retrying, 0);
+    }
+    fn transfer_phase(&self, phase: FilePhase, bytes: u64) {
+        if let Some(progress) = &self.transfer_progress {
+            progress.update(phase, bytes);
         }
     }
     pub fn with_deadline(&self, deadline: Instant) -> Self {
         Self {
-            signal: self.signal.clone(),
-            failure_time: self.failure_time.clone(),
             deadline: Some(self.deadline.map_or(deadline, |old| old.min(deadline))),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn stop_copy_on_failure(&self) -> Self {
+        Self {
+            copy_failure: Some(Arc::new(watch::channel(None).0)),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn for_copy_route(&self, source: &Location, destination: &Location) -> Self {
+        Self {
+            copy_route: Some(Arc::new((source.display(), destination.display()))),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn copy_failure(&self) -> Option<OperationError> {
+        self.copy_failure.as_ref()?.borrow().clone()
+    }
+    pub(crate) fn for_retry_attempt(&self) -> Self {
+        Self {
+            attempt_failure_time: Some(Arc::new(std::sync::Mutex::new(None))),
+            ..self.clone()
+        }
+    }
+    /// Record the cause before cleanup so other in-flight files can stop. The
+    /// copy-only signal leaves the command's Ctrl+C status independent.
+    pub fn record_error(&self, error: &OperationError) {
+        self.record_failure();
+        if self.attempt_failure_time.is_some() && error.context.retryable {
+            return;
+        }
+        if let Some(signal) = &self.copy_failure {
+            self.failure_time
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Instant::now);
+            signal.send_if_modified(|first| {
+                if first.is_some() {
+                    return false;
+                }
+                let mut error = error.clone();
+                if let Some(route) = &self.copy_route {
+                    error.context.source_uri = Some(route.0.clone());
+                    error.context.destination_uri = Some(route.1.clone());
+                }
+                *first = Some(error);
+                true
+            });
         }
     }
     pub fn record_failure(&self) {
-        self.failure_time
+        self.attempt_failure_time
+            .as_ref()
+            .unwrap_or(&self.failure_time)
             .lock()
             .unwrap()
             .get_or_insert_with(Instant::now);
@@ -44,6 +160,11 @@ impl CancelContext {
         self.cancelled_at()
             .into_iter()
             .chain(*self.failure_time.lock().unwrap())
+            .chain(
+                self.attempt_failure_time
+                    .as_ref()
+                    .and_then(|time| *time.lock().unwrap()),
+            )
             .min()
     }
     pub fn cleanup_deadline(&self) -> Instant {
@@ -75,10 +196,11 @@ impl CancelContext {
     pub fn cancelled_at(&self) -> Option<Instant> {
         let requested = *self.signal.borrow();
         let expired = self.deadline.filter(|d| Instant::now() >= *d);
-        match (requested, expired) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let failed = self.copy_failure.as_ref().and_then(|signal| {
+            signal.borrow().as_ref()?;
+            *self.failure_time.lock().unwrap()
+        });
+        requested.into_iter().chain(expired).chain(failed).min()
     }
     pub fn check(&self, stage: &'static str) -> Result<(), OperationError> {
         if self.is_cancelled() {
@@ -92,21 +214,25 @@ impl CancelContext {
         }
     }
     pub async fn cancelled(&self) {
-        let mut receiver = self.signal.subscribe();
-        let wait_signal = async {
-            loop {
-                if receiver.borrow_and_update().is_some() {
-                    return;
-                }
-                if receiver.changed().await.is_err() {
-                    return;
-                }
+        let mut user = self.signal.subscribe();
+        let wait_failure = async {
+            if let Some(signal) = &self.copy_failure {
+                let _ = signal.subscribe().wait_for(Option::is_some).await;
+            } else {
+                std::future::pending::<()>().await;
             }
         };
-        if let Some(deadline) = self.deadline {
-            tokio::select! { _ = wait_signal => {}, _ = tokio::time::sleep_until(deadline) => {} }
-        } else {
-            wait_signal.await;
+        let wait_deadline = async {
+            if let Some(deadline) = self.deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = user.wait_for(Option::is_some) => {},
+            _ = wait_failure => {},
+            _ = wait_deadline => {},
         }
     }
 }
@@ -247,15 +373,21 @@ pub async fn stream_to_session(
                 biased;
                 _ = cancel.cancelled() => return Err(OperationError::new(ErrorKind::Cancelled, "read", "operation cancelled")),
                 error = session.failure() => return Err(error),
-                result = body.read(&mut buffer) => result.map_err(|e| OperationError::new(ErrorKind::Io, "read", e.to_string()))?,
+                result = body.read(&mut buffer) => result.map_err(|error| {
+                    let mut failure = OperationError::new(ErrorKind::Io, "read", error.to_string());
+                    failure.context.retryable = matches!(error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof);
+                    failure
+                })?,
             };
             if count == 0 { break; }
             session.write(&buffer[..count], cancel).await?;
         }
         session.finish(true, warnings, cancel).await
     }.await;
-    if transfer.is_err() {
-        cancel.record_failure();
+    if let Err(error) = &transfer {
+        cancel.record_error(error);
         // Leave five seconds of the shared 50-second cleanup budget for
         // diagnostics; a future multipart adapter can use 30s + 15s to abort.
         match tokio::time::timeout_at(
@@ -295,6 +427,8 @@ pub struct ResolvedCopy {
     pub route: crate::CopyRoute,
     pub source_metadata: ObjectMetadata,
     pub destination_observation: DestinationObservation,
+    #[serde(default)]
+    pub retries_used: u32,
 }
 pub trait PlanStore: Send + Sync {
     fn set_cleanup_deadline(&mut self, _deadline: Instant) {}

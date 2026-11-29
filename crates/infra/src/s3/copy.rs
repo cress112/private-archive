@@ -4,7 +4,7 @@ use super::{
 };
 use archive_domain::*;
 use archive_sync::*;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, StorageClass};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
@@ -44,7 +44,57 @@ impl CopyPlan {
 
 pub struct S3RemoteCopy {
     pub(super) store: S3Store,
-    pub(super) class: DataClass,
+    pub(super) mode: CopyMode,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CopyMode {
+    Copy(DataClass),
+    Move,
+}
+
+impl CopyMode {
+    fn storage(self, source: &ObjectMetadata) -> Result<StorageClass, OperationError> {
+        Ok(match self {
+            Self::Copy(class) => storage_class(class),
+            Self::Move => match source.data_class.as_ref() {
+                Some(StoredClass::Standard) => StorageClass::Standard,
+                Some(StoredClass::Archived) => StorageClass::DeepArchive,
+                Some(StoredClass::Other(class)) => StorageClass::from(class.as_str()),
+                None => {
+                    return Err(OperationError::new(
+                        ErrorKind::Integrity,
+                        "s3-move",
+                        "source storage class is unknown",
+                    )
+                    .at(&source.location));
+                }
+            },
+        })
+    }
+
+    fn source_match(self, source: &ObjectMetadata) -> Result<Option<String>, OperationError> {
+        match self {
+            Self::Copy(_) => Ok(None),
+            Self::Move => source
+                .version_token
+                .as_ref()
+                .filter(|token| !token.is_empty() && token.as_str() != "*")
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| {
+                    OperationError::new(ErrorKind::Integrity, "s3-move", "source ETag is missing")
+                        .at(&source.location)
+                }),
+        }
+    }
+
+    fn destination_match(self) -> Option<String> {
+        match self {
+            Self::Copy(_) => None,
+            Self::Move => Some("*".into()),
+        }
+    }
 }
 
 // CopySource is a header, not the request URI. Encode once, including literal %,
@@ -84,35 +134,47 @@ impl RemoteCopy for S3RemoteCopy {
             let plan = CopyPlan::new(source.size.ok_or_else(|| {
                 OperationError::new(ErrorKind::Input, "s3-copy", "source size is required")
             })?)?;
+            let source_match = self.mode.source_match(source)?;
+            let storage = self.mode.storage(source)?;
             let encoded = copy_source(source_id);
             let result = if plan.parts == 0 {
+                let _slot = self.store.transfer_slot(cancel).await?;
                 mutate(
-                    async {
-                        let output = self
-                            .store
-                            .client
-                            .copy_object()
-                            .bucket(&dest.authority)
-                            .key(&dest.key)
-                            .metadata_directive(aws_sdk_s3::types::MetadataDirective::Copy)
-                            .copy_source(&encoded)
-                            .storage_class(storage_class(self.class))
-                            .send()
-                            .await
-                            .map_err(|e| sdk_error("s3-copy", destination, e, true))?;
-                        if output
-                            .copy_object_result()
-                            .and_then(|r| r.e_tag())
-                            .is_none_or(str::is_empty)
-                        {
-                            return Err(unknown(
-                                destination,
-                                "s3-copy",
-                                "copy response has no usable result",
-                            ));
+                    self.store.authenticated(cancel, |config| {
+                        let encoded = &encoded;
+                        let source_match = source_match.clone();
+                        let storage = storage.clone();
+                        async move {
+                            let output = self
+                                .store
+                                .client
+                                .copy_object()
+                                .bucket(&dest.authority)
+                                .key(&dest.key)
+                                .metadata_directive(aws_sdk_s3::types::MetadataDirective::Copy)
+                                .copy_source(encoded)
+                                .set_copy_source_if_match(source_match)
+                                .set_if_none_match(self.mode.destination_match())
+                                .storage_class(storage)
+                                .customize()
+                                .config_override(config)
+                                .send()
+                                .await
+                                .map_err(|e| sdk_error("s3-copy", destination, e, true))?;
+                            output
+                                .copy_object_result()
+                                .and_then(|r| r.e_tag())
+                                .filter(|tag| !tag.is_empty())
+                                .map(str::to_owned)
+                                .ok_or_else(|| {
+                                    unknown(
+                                        destination,
+                                        "s3-copy",
+                                        "copy response has no usable result",
+                                    )
+                                })
                         }
-                        Ok(())
-                    },
+                    }),
                     cancel,
                     destination,
                 )
@@ -121,12 +183,13 @@ impl RemoteCopy for S3RemoteCopy {
                 self.multipart(plan, &encoded, source, destination, warnings, cancel)
                     .await
             };
-            result.map_err(|mut e| {
+            let copy_etag = result.map_err(|mut e| {
                 e.context.source_uri = Some(source.location.display());
                 e
             })?;
             // A confirmed mutation remains confirmed if cancellation arrives now.
             // Verification and diagnostic delivery after commit are bounded.
+            cancel.verifying_transfer();
             let verify = CancelContext::new().with_deadline(
                 cancel.ancillary_deadline(Duration::from_secs(5), Duration::from_secs(3)),
             );
@@ -141,6 +204,19 @@ impl RemoteCopy for S3RemoteCopy {
                     e.context.destination_uri = Some(destination.display());
                     e
                 })?;
+            if matches!(self.mode, CopyMode::Move)
+                && observed.version_token.as_deref() != Some(&copy_etag)
+            {
+                let mut error = OperationError::new(
+                    ErrorKind::Integrity,
+                    "s3-move-verify",
+                    "destination ETag differs from the confirmed copy",
+                )
+                .at(&source.location);
+                error.outcome = OperationState::Unknown;
+                error.context.destination_uri = Some(destination.display());
+                return Err(error);
+            }
             if observed.size != Some(plan.size) {
                 let mut error = OperationError::new(
                     ErrorKind::Integrity,
@@ -219,21 +295,28 @@ impl S3RemoteCopy {
         destination: &Location,
         warnings: &dyn WarningSink,
         cancel: &CancelContext,
-    ) -> Result<(), OperationError> {
+    ) -> Result<String, OperationError> {
         let dest = self.store.id(destination, true)?;
+        let source_match = self.mode.source_match(source)?;
+        let storage = self.mode.storage(source)?;
         let created = mutate(
-            async {
-                self.store
-                    .client
-                    .create_multipart_upload()
-                    .set_metadata(Some(crate::attributes::encode(source)))
-                    .bucket(&dest.authority)
-                    .key(&dest.key)
-                    .storage_class(storage_class(self.class))
-                    .send()
-                    .await
-                    .map_err(|e| sdk_error("s3-copy-create", destination, e, true))
-            },
+            self.store.authenticated(cancel, |config| {
+                let storage = storage.clone();
+                async move {
+                    self.store
+                        .client
+                        .create_multipart_upload()
+                        .set_metadata(Some(crate::attributes::encode(source)))
+                        .bucket(&dest.authority)
+                        .key(&dest.key)
+                        .storage_class(storage)
+                        .customize()
+                        .config_override(config)
+                        .send()
+                        .await
+                        .map_err(|e| sdk_error("s3-copy-create", destination, e, true))
+                }
+            }),
             cancel,
             destination,
         )
@@ -267,50 +350,61 @@ impl S3RemoteCopy {
                     let encoded = encoded.to_owned();
                     let upload = upload.to_owned();
                     let failed = failed.clone();
+                    let source_match = source_match.clone();
                     let operation = cancel.clone();
                     let ready = inflight
                         .schedule(
                             async move {
+                                let _slot = store.transfer_slot(&operation).await?;
                                 let dest = store.id(&part_destination, true)?;
-                                let request = async {
-                                    let output = store
-                                        .client
-                                        .upload_part_copy()
-                                        .bucket(&dest.authority)
-                                        .key(&dest.key)
-                                        .upload_id(upload)
-                                        .part_number(number as i32)
-                                        .copy_source(encoded)
-                                        .copy_source_range(format!(
-                                            "bytes={offset}-{}",
-                                            offset + len - 1
-                                        ))
-                                        .send()
-                                        .await
-                                        .map_err(|e| {
-                                            sdk_error("s3-copy-part", &part_destination, e, true)
-                                        })?;
-                                    let part = output.copy_part_result().ok_or_else(|| {
-                                        unknown(
-                                            &part_destination,
-                                            "s3-copy-part",
-                                            "copy part response has no result",
-                                        )
-                                    })?;
-                                    let etag = part.e_tag().filter(|s| !s.is_empty()).ok_or_else(
-                                        || {
+                                let request = store.authenticated(&operation, |config| {
+                                    let (store, upload, encoded, part_destination) =
+                                        (&store, &upload, &encoded, &part_destination);
+                                    let source_match = source_match.clone();
+                                    async move {
+                                        let output = store
+                                            .client
+                                            .upload_part_copy()
+                                            .bucket(&dest.authority)
+                                            .key(&dest.key)
+                                            .upload_id(upload)
+                                            .part_number(number as i32)
+                                            .copy_source(encoded)
+                                            .set_copy_source_if_match(source_match)
+                                            .copy_source_range(format!(
+                                                "bytes={offset}-{}",
+                                                offset + len - 1
+                                            ))
+                                            .customize()
+                                            .config_override(config)
+                                            .send()
+                                            .await
+                                            .map_err(|e| {
+                                                sdk_error("s3-copy-part", part_destination, e, true)
+                                            })?;
+                                        let part = output.copy_part_result().ok_or_else(|| {
                                             unknown(
-                                                &part_destination,
+                                                part_destination,
                                                 "s3-copy-part",
-                                                "copy part response has no ETag",
+                                                "copy part response has no result",
                                             )
-                                        },
-                                    )?;
-                                    Ok(CompletedPart::builder()
-                                        .part_number(number as i32)
-                                        .e_tag(etag)
-                                        .build())
-                                };
+                                        })?;
+                                        let etag = part
+                                            .e_tag()
+                                            .filter(|s| !s.is_empty())
+                                            .ok_or_else(|| {
+                                                unknown(
+                                                    part_destination,
+                                                    "s3-copy-part",
+                                                    "copy part response has no ETag",
+                                                )
+                                            })?;
+                                        Ok(CompletedPart::builder()
+                                            .part_number(number as i32)
+                                            .e_tag(etag)
+                                            .build())
+                                    }
+                                });
                                 let result = tokio::time::timeout(super::API_TIMEOUT, request)
                                     .await
                                     .unwrap_or_else(|_| {
@@ -318,11 +412,15 @@ impl S3RemoteCopy {
                                             &part_destination,
                                             "s3-copy-part",
                                             "copy part timed out",
-                                        ))
+                                        )
+                                        .retryable())
                                     });
-                                if result.is_err() {
-                                    operation.record_failure();
+                                if result.is_ok() {
+                                    operation.transfer_bytes(len);
+                                }
+                                if let Err(error) = &result {
                                     failed.lock().unwrap().get_or_insert_with(Instant::now);
+                                    operation.record_error(error);
                                 }
                                 result
                             },
@@ -372,6 +470,7 @@ impl S3RemoteCopy {
                 completed.push(part);
             }
             cancel.check("s3-copy-complete")?;
+            cancel.verifying_transfer();
             inflight.validate_complete(plan.parts, completed.len())?;
             if completed.len() != plan.parts as usize {
                 return Err(unknown(
@@ -381,41 +480,49 @@ impl S3RemoteCopy {
                 ));
             }
             completed.sort_by_key(|p| p.part_number());
+            let parts = CompletedMultipartUpload::builder()
+                .set_parts(Some(completed))
+                .build();
             mutate(
-                async {
-                    let output = self
-                        .store
-                        .client
-                        .complete_multipart_upload()
-                        .bucket(&dest.authority)
-                        .key(&dest.key)
-                        .upload_id(upload)
-                        .mpu_object_size(plan.size as i64)
-                        .multipart_upload(
-                            CompletedMultipartUpload::builder()
-                                .set_parts(Some(completed))
-                                .build(),
-                        )
-                        .send()
-                        .await
-                        .map_err(|e| sdk_error("s3-copy-complete", destination, e, true))?;
-                    if output.e_tag().is_none_or(str::is_empty) {
-                        return Err(unknown(
-                            destination,
-                            "s3-copy-complete",
-                            "Complete response has no ETag",
-                        ));
+                self.store.authenticated(cancel, |config| {
+                    let parts = parts.clone();
+                    async move {
+                        let output = self
+                            .store
+                            .client
+                            .complete_multipart_upload()
+                            .bucket(&dest.authority)
+                            .key(&dest.key)
+                            .upload_id(upload)
+                            .mpu_object_size(plan.size as i64)
+                            .multipart_upload(parts)
+                            .set_if_none_match(self.mode.destination_match())
+                            .customize()
+                            .config_override(config)
+                            .send()
+                            .await
+                            .map_err(|e| sdk_error("s3-copy-complete", destination, e, true))?;
+                        output
+                            .e_tag()
+                            .filter(|tag| !tag.is_empty())
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                unknown(
+                                    destination,
+                                    "s3-copy-complete",
+                                    "Complete response has no ETag",
+                                )
+                            })
                     }
-                    Ok(())
-                },
+                }),
                 cancel,
                 destination,
             )
             .await
         }
         .await;
-        if result.is_err() {
-            cancel.record_failure();
+        if let Err(error) = &result {
+            cancel.record_error(error);
             let stopped = failed
                 .lock()
                 .unwrap()
@@ -436,20 +543,30 @@ impl S3RemoteCopy {
                     break;
                 }
             }
+            let deadline =
+                (Instant::now() + Duration::from_secs(15)).min(stopped + Duration::from_secs(45));
+            let cleanup_cancel = CancelContext::new().with_deadline(deadline);
             let cleanup = timeout_at(
-                (Instant::now() + Duration::from_secs(15)).min(stopped + Duration::from_secs(45)),
+                deadline,
                 self.store
-                    .client
-                    .abort_multipart_upload()
-                    .bucket(&dest.authority)
-                    .key(&dest.key)
-                    .upload_id(upload)
-                    .send(),
+                    .authenticated(&cleanup_cancel, |config| async move {
+                        self.store
+                            .client
+                            .abort_multipart_upload()
+                            .bucket(&dest.authority)
+                            .key(&dest.key)
+                            .upload_id(upload)
+                            .customize()
+                            .config_override(config)
+                            .send()
+                            .await
+                            .map_err(|e| sdk_error("s3-copy-abort", destination, e, true))
+                    }),
             )
             .await;
             if unconfirmed || !matches!(cleanup, Ok(Ok(_))) {
                 let message = match cleanup {
-                    Ok(Err(e)) => sdk_error("s3-copy-abort", destination, e, true).to_string(),
+                    Ok(Err(e)) => e.to_string(),
                     _ => "part or Abort response could not be confirmed".into(),
                 };
                 let _ = timeout_at(
@@ -467,5 +584,37 @@ impl S3RemoteCopy {
             }
         }
         result
+    }
+}
+
+impl RemoteMove for S3Store {
+    fn copy_new<'a>(
+        &'a self,
+        source: &'a ObjectMetadata,
+        destination: &'a Location,
+        warnings: &'a dyn WarningSink,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, SaveOutcome> {
+        Box::pin(async move {
+            S3RemoteCopy {
+                store: self.clone(),
+                mode: CopyMode::Move,
+            }
+            .copy(source, destination, warnings, cancel)
+            .await
+        })
+    }
+
+    fn remove_original<'a>(
+        &'a self,
+        source: &'a ObjectMetadata,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let id = self.id(&source.location, true)?;
+            self.remover()
+                .remove_matching(id, CopyMode::Move.source_match(source)?, cancel)
+                .await
+        })
     }
 }

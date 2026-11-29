@@ -183,6 +183,7 @@ dependencies = [
  "http-body",
  "index",
  "libc",
+ "percent-encoding",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4036,10 +4037,13 @@ dependencies = [
 name = "private-archive-gui"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "archive-config",
  "archive-domain",
  "archive-infra",
+ "cc",
  "clap",
+ "futures-util",
  "index",
  "serde_json",
  "slint",
@@ -4048,6 +4052,8 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "url",
+ "zbus",
 ]
 
 [[package]]
@@ -4954,6 +4960,7 @@ name = "sync"
 version = "0.0.0"
 dependencies = [
  "archive-domain",
+ "futures-util",
  "ignore",
  "index",
  "serde",

@@ -1,7 +1,11 @@
 //! Test-only driver invokes the same public callbacks as pointer/keyboard input.
 use crate::*;
 use serde_json::{Value, json};
-use std::{cell::Cell, path::PathBuf, time::Instant};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 struct Driver {
     actions: Vec<Value>,
     index: Cell<usize>,
@@ -64,7 +68,21 @@ fn capture(ui: &AppWindow, driver: &Driver, name: &str) -> Result<(), Box<dyn st
     };
     std::fs::write(path, ppm)?;
     let columns:Vec<_>=ui.get_columns().iter().map(|c|{
-        let rows:Vec<_>=(0..c.rows.row_count().min(256)).filter_map(|i|c.rows.row_data(i)).filter(|r|r.loaded).map(|r|json!({"name":r.name.as_str(),"uri":r.uri.as_str(),"kind":r.kind.as_str()})).collect();
+        let rows: Vec<_> = (0..c.rows.row_count().min(256))
+            .filter_map(|i| c.rows.row_data(i))
+            .filter(|r| r.loaded)
+            .map(|r| {
+                let bg = r.storage_background;
+                let fg = r.filename_color;
+                json!({
+                    "name": r.name.as_str(), "uri": r.uri.as_str(), "kind": r.kind.as_str(),
+                    "marked": r.marked,
+                    "background": [bg.red(), bg.green(), bg.blue()],
+                    "filename_color": [fg.red(), fg.green(), fg.blue()],
+                    "filename_weight": r.filename_weight,
+                })
+            })
+            .collect();
         json!({"title":c.title.as_str(),"count":c.rows.row_count(),"selected":c.selected,"rows":rows,"width":c.width,"scroll_y":c.scroll_y})
     }).collect();
     let details: Vec<_> = ui
@@ -82,6 +100,36 @@ fn capture(ui: &AppWindow, driver: &Driver, name: &str) -> Result<(), Box<dyn st
     let mut value = value;
     value["elapsed_ms"] = json!(driver.started.elapsed().as_millis());
     value["loading"] = json!(ui.get_loading());
+    value["form"] = json!({"kind": ui.get_form_kind(), "source": ui.get_form_source().as_str(), "destination": ui.get_form_destination().as_str(), "effective": ui.get_form_effective().as_str(), "error": ui.get_form_error().as_str(), "busy": ui.get_form_busy(), "restore": ui.get_restore_rows().iter().map(|row| json!({"uri":row.uri.as_str(), "recursive":row.recursive, "depth":row.depth.as_str()})).collect::<Vec<_>>()});
+    value["jobs"] = json!(ui.get_job_rows().iter().map(|row| json!({"id":row.id.as_str(),"title":row.title.as_str(),"summary":row.summary.as_str(),"confirmation":row.confirmation.as_str(),"problem":row.problem.as_str(),"diagnostics":row.diagnostics.as_str()})).collect::<Vec<_>>());
+    value["jobs_open"] = json!(ui.get_jobs_open());
+    value["job_selected"] = json!(ui.get_job_selected().id.as_str());
+    let selected = ui.get_job_selected();
+    value["job_remote_log"] = json!(selected.remote_log.as_str());
+    value["job_progress"] = json!({
+        "label": selected.progress_label.as_str(),
+        "fraction": selected.progress_fraction,
+        "rows": selected.progress_rows.iter().map(|row| json!({
+            "label": row.label.as_str(), "status": row.status.as_str(), "fraction": row.fraction,
+        })).collect::<Vec<_>>(),
+    });
+    value["job_results"] = json!(
+        ui.get_job_results()
+            .iter()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+    );
+    value["job_next"] = json!(ui.get_job_next());
+    value["active_count"] = json!(ui.get_active_count());
+    value["picker_busy"] = json!(ui.get_picker_busy());
+    value["marked_actions_enabled"] = json!(ui.get_marked_actions_enabled());
+    value["marked_count"] = json!(ui.get_marked_count());
+    value["upload_active"] = json!(ui.get_upload_active());
+    value["action_name"] = json!(ui.get_action_name().as_str());
+    #[cfg(target_os = "macos")]
+    {
+        value["picker_visible"] = json!(picker::visible());
+    }
     driver.states.borrow_mut().push(value.clone());
     std::fs::write(&driver.report, serde_json::to_vec_pretty(&value)?)?;
     std::fs::write(
@@ -120,7 +168,7 @@ fn step(weak: slint::Weak<AppWindow>, driver: Rc<Driver>) {
         later(weak, driver, Duration::from_millis(20));
         return;
     }
-    if kind == "select_uri" {
+    if matches!(kind, "select_uri" | "mark_uri") {
         let column = action["column"].as_i64().unwrap_or(0) as usize;
         if let Some(c) = ui.get_columns().row_data(column) {
             let target = action["uri"].as_str().unwrap_or("");
@@ -140,7 +188,11 @@ fn step(weak: slint::Weak<AppWindow>, driver: Rc<Driver>) {
                 }
             }
             if let Some(row) = found {
-                ui.invoke_select_row(column as i32, row as i32);
+                if kind == "mark_uri" {
+                    ui.invoke_mark_row(column as i32, row as i32);
+                } else {
+                    ui.invoke_select_row(column as i32, row as i32);
+                }
                 driver.index.set(index + 1);
                 later(weak, driver, Duration::from_millis(120));
                 return;
@@ -175,7 +227,139 @@ fn step(weak: slint::Weak<AppWindow>, driver: Rc<Driver>) {
         return;
     }
     let n = |key: &str| action[key].as_i64().unwrap_or(0) as i32;
+    if (kind == "wait_jobs"
+        && (ui.get_form_busy()
+            || action["active"]
+                .as_i64()
+                .is_some_and(|count| count != i64::from(ui.get_active_count()))
+            || action["confirm"]
+                .as_i64()
+                .is_some_and(|count| count != i64::from(ui.get_confirmation_count()))
+            || action["count"]
+                .as_u64()
+                .is_some_and(|count| count != ui.get_job_rows().row_count() as u64)))
+        || (kind == "wait_results" && ui.get_job_results().row_count() != n("count") as usize)
+        || (kind == "wait_remote_log"
+            && Some(ui.get_job_selected().remote_log.as_str()) != action["value"].as_str())
+        || (kind == "wait_picker_done" && ui.get_picker_busy())
+        || (kind == "wait_form" && ui.get_form_busy())
+        || (kind == "wait_directory_size"
+            && ui
+                .get_details()
+                .row_data(private_archive_gui::browser::SIZE_DETAIL_ROW)
+                .is_some_and(|row| row.value == "計算中"))
+    {
+        later(weak, driver, Duration::from_millis(20));
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if kind == "wait_picker" && !picker::visible() {
+        later(weak, driver, Duration::from_millis(20));
+        return;
+    }
+    let setting_index = || match action["key"].as_str() {
+        Some(key) => ui
+            .get_settings()
+            .iter()
+            .position(|row| row.key.as_str() == key)
+            .expect("test setting key") as i32,
+        None => n("index"),
+    };
     match kind {
+        "form" => ui.invoke_open_form(n("kind")),
+        "form_values" => {
+            if let Some(v) = action["source"].as_str() {
+                ui.invoke_edit_path(0);
+                ui.set_form_source(v.into());
+            }
+            if let Some(v) = action["destination"].as_str() {
+                ui.invoke_edit_path(1);
+                ui.set_form_destination(v.into());
+            }
+            if let Some(v) = action["recursive"].as_bool() {
+                ui.set_form_recursive(v);
+            }
+            if let Some(v) = action["depth"].as_str() {
+                ui.set_form_depth(v.into());
+            }
+            if let Some(v) = action["duration"].as_str() {
+                ui.set_form_duration(v.into());
+            }
+        }
+        "use_selection" => ui.invoke_use_selection(),
+        "form_submit" => ui.invoke_submit_form(),
+        "form_close" => ui.invoke_close_form(),
+        "mock_picker_paths" => picker::fixture_paths(
+            action["paths"]
+                .as_array()
+                .expect("fixture paths")
+                .iter()
+                .map(|path| PathBuf::from(path.as_str().expect("absolute fixture path")))
+                .collect(),
+        ),
+        "row_action" => {
+            let row = if action["selected"].as_bool() == Some(true) {
+                ui.get_selected_item()
+            } else {
+                FileRow::default()
+            };
+            ui.invoke_row_action(n("kind"), row);
+        }
+        "selection_fields" => {
+            if let Some(name) = action["name"].as_str() {
+                ui.set_action_name(name.into());
+            }
+            if let Some(name) = action["folder"].as_str() {
+                ui.set_upload_name(name.into());
+            }
+            if let Some(duration) = action["duration"].as_str() {
+                ui.set_form_duration(duration.into());
+            }
+        }
+        "selection_submit" => ui.invoke_submit_selection(),
+        "upload_choose" => ui.invoke_choose_upload(n("mode")),
+        "upload_cancel" => ui.invoke_cancel_upload(),
+        "restore_add" => ui.invoke_add_restore(action["marked"].as_bool().unwrap_or(false)),
+        "restore_edit" => {
+            let index = n("index");
+            let mut row = ui
+                .get_restore_rows()
+                .row_data(index as usize)
+                .expect("restore test row");
+            if let Some(v) = action["recursive"].as_bool() {
+                row.recursive = v;
+            }
+            if let Some(v) = action["depth"].as_str() {
+                row.depth = v.into();
+            }
+            ui.invoke_edit_restore(index, row);
+        }
+        "jobs" => ui.invoke_open_jobs(),
+        "jobs_close" => ui.invoke_close_jobs(),
+        "job_select" => ui.invoke_select_job(action["id"].as_str().expect("job ID").into()),
+        "job_page" => ui.invoke_job_page(n("direction")),
+        "job_reply" => ui.invoke_reply_job(action["approved"].as_bool().unwrap_or(false)),
+        "job_cancel" => ui.invoke_cancel_job(),
+        "pick" => ui.invoke_pick_path(n("field"), n("mode")),
+        #[cfg(target_os = "macos")]
+        "picker_cancel" => picker::cancel_fixture_panel(),
+        "key" => {
+            let text: slint::SharedString = match action["value"].as_str() {
+                Some("tab") => slint::platform::Key::Tab.into(),
+                Some("enter") => slint::platform::Key::Return.into(),
+                Some("escape") => slint::platform::Key::Escape.into(),
+                Some("up") => slint::platform::Key::UpArrow.into(),
+                Some("down") => slint::platform::Key::DownArrow.into(),
+                Some("left") => slint::platform::Key::LeftArrow.into(),
+                Some("right") => slint::platform::Key::RightArrow.into(),
+                _ => " ".into(),
+            };
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+        }
+        "wait_jobs" | "wait_results" | "wait_picker" | "wait_picker_done" | "wait_form" => {}
         "pointer_down" | "pointer_move" | "pointer_up" | "scroll" => {
             let position = slint::LogicalPosition::new(
                 action["x"].as_f64().unwrap_or(0.) as f32,
@@ -210,22 +394,24 @@ fn step(weak: slint::Weak<AppWindow>, driver: Rc<Driver>) {
                 action["x"].as_f64().unwrap_or(0.) as f32,
                 action["y"].as_f64().unwrap_or(0.) as f32,
             );
+            let button = if action["button"].as_str() == Some("right") {
+                slint::platform::PointerEventButton::Right
+            } else {
+                slint::platform::PointerEventButton::Left
+            };
             ui.window()
                 .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
             ui.window()
                 .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
             ui.window()
-                .dispatch_event(slint::platform::WindowEvent::PointerPressed {
-                    position,
-                    button: slint::platform::PointerEventButton::Left,
-                });
+                .dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
             let weak = ui.as_weak();
             slint::Timer::single_shot(Duration::from_millis(35), move || {
                 if let Some(ui) = weak.upgrade() {
                     ui.window()
                         .dispatch_event(slint::platform::WindowEvent::PointerReleased {
                             position,
-                            button: slint::platform::PointerEventButton::Left,
+                            button,
                         });
                 }
             });
@@ -251,10 +437,11 @@ fn step(weak: slint::Weak<AppWindow>, driver: Rc<Driver>) {
         "cancel" => ui.invoke_cancel_operation(),
         "settings" => ui.invoke_open_settings(),
         "create_settings" => ui.invoke_create_settings(),
-        "edit_setting" => {
-            ui.invoke_edit_setting(n("index"), action["value"].as_str().unwrap_or("").into())
-        }
-        "reset_setting" => ui.invoke_reset_setting(n("index")),
+        "edit_setting" => ui.invoke_edit_setting(
+            setting_index(),
+            action["value"].as_str().unwrap_or("").into(),
+        ),
+        "reset_setting" => ui.invoke_reset_setting(setting_index()),
         "save_settings" => ui.invoke_save_settings(),
         "cancel_settings" => ui.invoke_close_settings(),
         "sort" => {

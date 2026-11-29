@@ -1,0 +1,248 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit } from "controls.slint";
+
+export struct RestoreRow { uri: string, namespace: string, recursive: bool, depth: string }
+export struct JobProgressRow { label: string, status: string, fraction: float, has-bar: bool }
+export struct JobRow {
+    id: string, title: string, subject: string, summary: string, confirmation: string,
+    problem: string, diagnostics: string, cancellable: bool, finished: bool,
+    progress-label: string, progress-fraction: float, progress-rows: [JobProgressRow],
+    active-files: [JobProgressRow],
+    remote-log: string,
+}
+
+component ProgressTrack inherits Rectangle {
+    in property <float> fraction;
+    border-radius: 3px;
+    background: #e7edf5;
+    Rectangle { width: parent.width * clamp(root.fraction, 0, 1); height: parent.height; border-radius: 3px; background: #3769a2; }
+}
+
+component JobProgressLine inherits HorizontalLayout {
+    in property <JobProgressRow> progress-row;
+    spacing: 8px;
+    Text { text: root.progress-row.label; color: #27364b; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; font-size: 12px; }
+    if root.progress-row.has-bar: Rectangle {
+        width: 60px;
+        ProgressTrack { y: (parent.height - self.height) / 2; width: parent.width; height: 6px; fraction: root.progress-row.fraction; }
+    }
+    if root.progress-row.status != "": Text { text: root.progress-row.status; color: #4a5c71; vertical-alignment: center; font-size: 11px; }
+}
+
+export component SelectionForm inherits Rectangle {
+    in property <int> kind;
+    in property <string> targets;
+    in property <string> error;
+    in-out property <string> value;
+    in-out property <string> duration;
+    in property <bool> busy;
+    callback submit();
+    callback close();
+    callback choose(int);
+
+    background: #ffffff; border-width: 1px; border-color: #bac5d6; border-radius: 6px;
+    VerticalLayout {
+        padding: 18px; spacing: 10px;
+        Text { text: root.kind == 5 ? "復元要求" : root.kind == 6 ? "名前を変更" : "ローカルからコピー"; font-size: 18px; color: #27364b; }
+        if root.kind != 7: Text { text: root.targets; wrap: word-wrap; color: #475569; }
+        if root.kind == 5: HorizontalLayout {
+            spacing: 12px;
+            Text { text: "復元後の保持期間"; color: #34435b; vertical-alignment: center; }
+            LineEdit { height: 32px; text <=> root.duration; placeholder-text: "例 7d または 2w"; enabled: !root.busy; }
+        }
+        if root.kind == 6: LineEdit { height: 32px; text <=> root.value; enabled: !root.busy; }
+        if root.error != "": Text { text: root.error; color: #a32927; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "取消"; enabled: !root.busy; clicked => { root.close(); } }
+            if root.kind == 7: Button { text: "ファイルを選択…"; enabled: !root.busy; clicked => { root.choose(1); } }
+            if root.kind == 7: Button { text: "フォルダを選択…"; enabled: !root.busy; clicked => { root.choose(2); } }
+            if root.kind != 7: Button {
+                text: root.kind == 5 ? "復元を要求" : "変更";
+                enabled: !root.busy && (root.kind == 5 ? root.duration != "" : root.value != "");
+                clicked => { root.submit(); }
+            }
+        }
+    }
+}
+
+export component OperationForm inherits Rectangle {
+    in property <int> kind;
+    in-out property <string> source;
+    in-out property <string> destination;
+    in-out property <bool> recursive;
+    in-out property <string> depth;
+    in-out property <string> duration;
+    in property <[RestoreRow]> restore-rows;
+    in property <string> effective;
+    in property <string> error;
+    in property <bool> busy;
+    in property <bool> picking;
+    in property <bool> selected;
+    in property <int> marks;
+    callback edit-path(int);
+    callback use-selection();
+    callback pick(int, int);
+    callback add-restore(bool);
+    callback edit-restore(int, RestoreRow);
+    callback move-restore(int, int);
+    callback submit();
+    callback close();
+    background: #ffffff; border-width: 1px; border-color: #bac5d6; border-radius: 6px;
+
+    VerticalLayout {
+        padding: 20px; spacing: 10px;
+        Text { text: root.kind == 0 ? "一覧" : root.kind == 1 ? "コピー" : root.kind == 2 ? "削除" : root.kind == 3 ? "復元要求" : "再照合"; color: #27364b; font-size: 19px; }
+        if root.effective != "": Text { text: root.effective; color: #52637c; font-size: 12px; }
+        Text { text: root.kind == 1 ? "コピー元" : root.kind == 3 ? "復元対象の URI" : "対象 URI"; color: #52637c; }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { text <=> root.source; placeholder-text: root.kind == 0 ? "未指定でバケット一覧" : root.kind == 1 ? "絶対パスまたは s3://bucket/key" : "s3://bucket/key"; enabled: !root.busy; edited => { root.edit-path(0); } }
+            Button { width: 122px; text: "選択項目を使う"; enabled: root.selected && !root.busy && !root.picking; clicked => { root.use-selection(); } }
+            if root.kind == 3: Button { width: 72px; text: "追加"; enabled: root.source != "" && !root.busy; clicked => { root.add-restore(false); } }
+        }
+        if root.kind == 1: HorizontalLayout {
+            spacing: 8px;
+            Button { width: 126px; text: "元のファイル…"; enabled: !root.busy && !root.picking; clicked => { root.pick(0, 0); } }
+            Button { width: 126px; text: "元のフォルダ…"; enabled: !root.busy && !root.picking; clicked => { root.pick(0, 1); } }
+        }
+        if root.kind == 1: Text { text: "コピー先"; color: #52637c; }
+        if root.kind == 1: HorizontalLayout {
+            spacing: 8px;
+            LineEdit { text <=> root.destination; placeholder-text: "絶対パスまたは s3://bucket/key"; enabled: !root.busy; edited => { root.edit-path(1); } }
+            Button { width: 108px; text: "既存ファイル…"; enabled: !root.busy && !root.picking; clicked => { root.pick(1, 0); } }
+            Button { width: 108px; text: "フォルダ…"; enabled: !root.busy && !root.picking; clicked => { root.pick(1, 1); } }
+            Button { width: 108px; text: "新規保存先…"; enabled: !root.busy && !root.picking; clicked => { root.pick(1, 2); } }
+        }
+        if root.kind != 3: HorizontalLayout {
+            spacing: 8px;
+            Button { width: 122px; text: root.recursive ? "☑ 再帰" : "☐ 再帰"; enabled: !root.busy; clicked => { root.recursive = !root.recursive; if !root.recursive { root.depth = ""; } } }
+            LineEdit { width: 120px; text <=> root.depth; enabled: root.recursive && !root.busy; placeholder-text: "深さ（無制限）"; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if root.kind == 3: HorizontalLayout {
+            spacing: 8px;
+            Button { width: 160px; text: "選択を一括追加 (" + root.marks + ")"; enabled: !root.busy && root.marks > 0; clicked => { root.add-restore(true); } }
+            Text { text: "保持期間"; color: #52637c; vertical-alignment: center; }
+            LineEdit { width: 160px; text <=> root.duration; enabled: !root.busy; placeholder-text: "例 7d / 1w"; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if root.kind == 3: ListView {
+            vertical-stretch: 1;
+            for row[index] in root.restore-rows: HorizontalLayout {
+                height: 38px; spacing: 5px;
+                LineEdit { text: row.uri; enabled: !root.busy; edited => { root.edit-restore(index, { uri: self.text, namespace: "", recursive: row.recursive, depth: row.depth }); } }
+                Button { width: 71px; text: row.recursive ? "☑ 再帰" : "☐ 再帰"; enabled: !root.busy; clicked => { root.edit-restore(index, { uri: row.uri, namespace: row.namespace, recursive: !row.recursive, depth: "" }); } }
+                LineEdit { width: 76px; text: row.depth; enabled: row.recursive && !root.busy; placeholder-text: "深さ"; edited => { root.edit-restore(index, { uri: row.uri, namespace: row.namespace, recursive: row.recursive, depth: self.text }); } }
+                Button { width: 30px; text: "↑"; enabled: !root.busy && index > 0; clicked => { root.move-restore(index, -1); } }
+                Button { width: 30px; text: "↓"; enabled: !root.busy && index + 1 < root.restore-rows.length; clicked => { root.move-restore(index, 1); } }
+                Button { width: 48px; text: "除く"; enabled: !root.busy; clicked => { root.move-restore(index, 0); } }
+            }
+        }
+        if root.kind != 3: Rectangle { vertical-stretch: 1; }
+        if root.error != "": Text { text: root.error; color: #a32927; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "閉じる"; enabled: !root.busy && !root.picking; clicked => { root.close(); } }
+            Button { text: root.kind == 0 ? "一覧を表示" : root.kind == 2 ? "削除対象を確認" : "開始"; enabled: !root.busy && !root.picking; clicked => { root.submit(); } }
+        }
+    }
+}
+
+export component JobPanel inherits FocusScope {
+    in property <[JobRow]> jobs;
+    in property <JobRow> selected;
+    in property <[string]> rows;
+    in property <bool> previous;
+    in property <bool> next;
+    private property <bool> history;
+    private property <string> history-job;
+    changed selected => {
+        if root.selected.id != root.history-job {
+            root.history-job = root.selected.id;
+            root.history = false;
+        }
+    }
+    callback select-job(string);
+    callback page(int);
+    callback reply(bool);
+    callback cancel();
+    callback close();
+    enabled: root.visible;
+    focus-on-click: false;
+    public function focus-keyboard() { root.focus(); }
+
+    capture-key-pressed(event) => {
+        if event.text == Key.Escape {
+            if root.selected.confirmation != "" {
+                root.reply(false);
+            } else {
+                root.close();
+            }
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle { width: root.width; height: root.height; background: #ffffff; border-width: 1px; border-color: #bac5d6; border-radius: 6px; }
+    VerticalLayout {
+        padding: 18px; spacing: 8px;
+        Text { text: "操作結果"; font-size: 19px; color: #27364b; }
+        if root.jobs.length == 0: Text { text: "表示する操作はありません"; color: #52637c; }
+        HorizontalLayout {
+            spacing: 12px; vertical-stretch: 1;
+            ListView {
+                width: 190px;
+                for job in root.jobs: VerticalLayout {
+                    height: 34px + (job.id == root.selected.id ? 0px : job.active-files.length * 26px);
+                    Button { height: 34px; text: (job.id == root.selected.id ? "▸ " : "") + job.title; clicked => { root.select-job(job.id); } }
+                    if job.id != root.selected.id: VerticalLayout {
+                        for file in job.active-files: JobProgressLine { height: 26px; progress-row: file; }
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: 8px;
+                if root.selected.subject != "": Text { text: root.selected.subject; color: #52637c; wrap: word-wrap; }
+                if root.selected.id != "": Text { text: root.selected.summary; color: #27364b; wrap: word-wrap; }
+                if root.selected.confirmation != "": Text { text: root.selected.confirmation; color: #7c3900; wrap: word-wrap; }
+                if root.selected.problem != "": Text { text: root.selected.problem; color: #a32927; wrap: word-wrap; }
+                if root.selected.progress-label != "" && !root.history: ListView {
+                    for file in root.selected.progress-rows: JobProgressLine { height: 24px; progress-row: file; }
+                }
+                if root.history: VerticalLayout {
+                    for file in root.selected.active-files: JobProgressLine { height: 24px; progress-row: file; }
+                }
+                if root.selected.progress-label == "" || root.history: ListView {
+                    for row in root.rows: Text { text: row; color: #27364b; font-size: 12px; wrap: word-wrap; }
+                }
+                if root.selected.diagnostics != "": ScrollView { height: 72px; Text { text: root.selected.diagnostics; color: #52637c; wrap: word-wrap; font-size: 11px; } }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Button { width: 64px; text: "前へ"; enabled: root.previous && (root.history || root.selected.progress-label == ""); clicked => { root.page(-1); } }
+            Button { width: 64px; text: "次へ"; enabled: root.next && (root.history || root.selected.progress-label == ""); clicked => { root.page(1); } }
+            Button { width: 100px; text: root.selected.progress-label != "" && !root.history ? "全明細を表示" : "明細再読込"; enabled: root.selected.id != ""; clicked => { root.history = true; root.page(0); } }
+            if root.history && root.selected.progress-label != "": Button { width: 100px; text: "進捗を表示"; clicked => { root.history = false; } }
+            Rectangle { horizontal-stretch: 1; }
+            if root.selected.cancellable: Button { width: 92px; text: "操作を取消"; clicked => { root.cancel(); } }
+            if root.selected.confirmation != "": Button { width: 92px; text: "拒否"; clicked => { root.reply(false); } }
+            if root.selected.confirmation != "": Button { width: 106px; text: "削除を承認"; clicked => { root.reply(true); } }
+            Button { width: 78px; text: "閉じる"; clicked => { root.close(); } }
+        }
+        if root.selected.progress-label != "": HorizontalLayout {
+            spacing: 10px; height: 22px;
+            Text { text: root.selected.progress-label; vertical-alignment: center; color: #27364b; font-size: 12px; }
+            Rectangle {
+                horizontal-stretch: 1;
+                ProgressTrack { y: (parent.height - self.height) / 2; width: parent.width; height: 8px; fraction: root.selected.progress-fraction; }
+            }
+        }
+        if root.selected.remote-log != "": Text {
+            height: 22px; text: root.selected.remote-log; font-size: 12px;
+            color: #4a5c71; vertical-alignment: center; overflow: elide;
+        }
+    }
+}

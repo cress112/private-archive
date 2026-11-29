@@ -1,7 +1,7 @@
 # index 設計
 
 2026-11-22、P2-02/P3-02の具体方式を[Phase 2・3実装設計](../PHASE2_3_DESIGN.md)に確定した。以下はPhase 1からの段階的検討記録を含み、残論点の現行解決は同実装設計を優先する。
-全体設計: [../../../DESIGN.md](../DESIGN.md)。要件: [REQUIREMENTS.md](REQUIREMENTS.md)。2026-11-15、P0-03のローカルインデックス設計を確定。P1-07で以下のport/adapterを実装し、同梱SQLite 3.54.1で検証した。詳細は [コピーコア・インデックス検証](../../CORE_COPY_VALIDATION.md)。S3上のDB取得・書戻し・多重実行の具体方式はP2-02へ残す。2026-11-20に利用者向け契約は、S3書戻しは変更時に終了時1回、途中失敗・Ctrl+C時も予算内で試行、競合時は無条件上書きせず、その実行内で通知して終え、自動マージ・再試行なしと確定した。質問19の追加指示により、未送信分の永続管理・専用復旧は設けない。更新系はその実行で取得した実ストア情報だけで実行判断する。保存先切り替えだけ・自動変換なし・破損時の明示手順は要件確定済み。
+全体設計: [../../../DESIGN.md](../DESIGN.md)。要件: [REQUIREMENTS.md](REQUIREMENTS.md)。2026-11-15、P0-03のローカルインデックス設計を確定。P1-07で以下のport/adapterを実装し、同梱SQLite 3.54.1で検証した。詳細は [コピーコア・インデックス検証](../CORE_COPY_VALIDATION.md)。S3上のDB取得・書戻し・多重実行の具体方式はP2-02へ残す。2026-11-20に利用者向け契約は、S3書戻しは変更時に終了時1回、途中失敗・Ctrl+C時も予算内で試行、競合時は無条件上書きせず、その実行内で通知して終え、自動マージ・再試行なしと確定した。質問19の追加指示により、未送信分の永続管理・専用復旧は設けない。更新系はその実行で取得した実ストア情報だけで実行判断する。保存先切り替えだけ・自動変換なし・破損時の明示手順は要件確定済み。
 
 ## DBの選定とadapter
 
@@ -134,12 +134,12 @@ SQLite adapterはDB内の順序検索またはFILE-backedの一時ソートを�
 
 既存IndexReadを維持し、SortSpec・BrowseRequestとIndexBrowse/IndexListingを追加した。object/children/rootsの投影と完全一致優先、除外通知の有界ページ、取消用BrowseControlを公開する。portにはSQLやS3の保存先情報を含めない。SQLite側で短いsource queryと別の一時結果を組み合わせ、row_numberによる順序番号でページを取得する。SQLのORDER BYはenumからだけ生成する。元のDBのread transactionを表示の寿命まで保持せず、元DBの保存形式/スキーマを変更しない。
 
-元objectsのqueryではnullableなOR条件に依存するページ検索をやめ、namespace/scheme/authorityとBLOB keyの明示的な半開区間・cursor範囲を使う。prefix境界・同時利用・WAL snapshotを含む既存9検証も再確認した。詳細は[Phase 2検証](../../PHASE2_VALIDATION.md)。
+元objectsのqueryではnullableなOR条件に依存するページ検索をやめ、namespace/scheme/authorityとBLOB keyの明示的な半開区間・cursor範囲を使う。prefix境界・同時利用・WAL snapshotを含む既存9検証も再確認した。詳細は[Phase 2検証](../PHASE2_VALIDATION.md)。
 
 ## P2-06のファイル取込（2026-11-22）
 
 IndexSnapshotにbegin_importを追加し、SnapshotImport/ImportControl/ImportSummaryを公開した。保存先の取得前にローカルrevisionを捕捉し、検査済みファイルを最大256件/512 KiBのページで取り込む。開始後に更新された行を保持し、不明値とqueried_atを受信時刻で埋め直さない。全ページ取得成功時だけ古い未受信行を短いtransactionで削除する。途中失敗・取消では反映済みページを残し、未受信範囲を削除しない。load(None)は確認済み未作成の写しを表す。IndexDatabaseの論理revisionとcloseも共通portにし、取得/保存の組立ては具体的なDB形式を解釈しない。
 
-SQLite adapterの接続内FILE-backed TEMP表だけを使い、DBのrename交換、永続dirty状態、S3/ETag列は追加しない。import sessionの放棄もleaseで回収する。保存先portはsync、共有組立てManagedIndexとS3のキャッシュ・条件付き転送はinfraに置く。[実装検証](../../PHASE2_VALIDATION.md)を参照。
+SQLite adapterの接続内FILE-backed TEMP表だけを使い、DBのrename交換、永続dirty状態、S3/ETag列は追加しない。import sessionの放棄もleaseで回収する。保存先portはsync、共有組立てManagedIndexとS3のキャッシュ・条件付き転送はinfraに置く。[実装検証](../PHASE2_VALIDATION.md)を参照。
 
 P2-12の100万件検証では、明示的なprefix下限とcursor下限を併記しても、SQLiteが弱いprefix下限から毎ページ読み直すことを確認した。有効な下限を1つだけ渡し、prefix以上のcursorなら排他的cursor、未指定/下回るcursorなら包含prefixを使う。2万件の先頭/末尾付近の実queryがどちらも6,400 VMステップとなる回帰テストで、既読行の再走査を検出する。DB共通portや保存形式は変えない。

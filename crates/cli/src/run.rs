@@ -7,6 +7,7 @@ use std::time::Duration;
 pub async fn execute(prepared: PreparedCommand) -> u8 {
     match prepared {
         PreparedCommand::Copy(prepared) => execute_copy(prepared).await,
+        PreparedCommand::Move(prepared) => crate::move_command::execute(prepared).await,
         PreparedCommand::Config(prepared) => crate::cfg::execute(prepared).await,
         PreparedCommand::List(prepared) => crate::ls::execute(prepared).await,
         PreparedCommand::Reconcile(prepared) => crate::reconcile::execute(prepared).await,
@@ -36,7 +37,7 @@ async fn transfer(
     }
     #[cfg(feature = "test-fixtures")]
     let store = if let Some(endpoint) = &prepared.test_endpoint {
-        let store = S3Store::for_test(endpoint)?;
+        let store = S3Store::for_test_operation(endpoint, cancel)?;
         fn convert(store: &S3Store, location: &Location) -> Result<Location, OperationError> {
             match location {
                 Location::Remote(id) => store.object(&id.authority, &id.key),
@@ -95,6 +96,7 @@ async fn transfer(
         destination: prepared.destination.clone(),
         cwd: prepared.cwd.clone(),
         ignore: prepared.settings.ignore.value.clone(),
+        retry_count: prepared.settings.copy_retry_count.value,
     };
     let mut plan = match DiskPlan::new().await {
         Ok(plan) => plan,

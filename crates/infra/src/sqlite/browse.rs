@@ -10,6 +10,7 @@ struct Listing {
     db: Arc<Mutex<QueryDb>>,
     summary: ListingSummary,
     control: BrowseControl,
+    sort_by_extension: bool,
 }
 fn task_error(e: tokio::task::JoinError) -> OperationError {
     error("index-browse-worker", e)
@@ -24,14 +25,14 @@ fn checked<T>(control: &BrowseControl, result: rusqlite::Result<T>) -> Result<T,
     result.map_err(sql_error)
 }
 impl Listing {
-    async fn new(control: BrowseControl) -> Result<Self, OperationError> {
+    async fn new(control: BrowseControl, sort: &SortSpec) -> Result<Self, OperationError> {
         let c = control.clone();
         let db=tokio::task::spawn_blocking(move||{
             c.check()?;
             let file=tempfile::NamedTempFile::new().map_err(|e|error("index-browse-temp",e))?;
             let mut db=Connection::open(file.path()).map_err(sql_error)?;
             db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-8192; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
-                CREATE TABLE entries(namespace TEXT NOT NULL,scheme TEXT NOT NULL,authority TEXT NOT NULL,object_key BLOB NOT NULL,kind INTEGER NOT NULL,uri BLOB NOT NULL,name BLOB NOT NULL,size_bytes INTEGER,metadata TEXT,PRIMARY KEY(namespace,scheme,authority,object_key,kind)) WITHOUT ROWID;
+                CREATE TABLE entries(namespace TEXT NOT NULL,scheme TEXT NOT NULL,authority TEXT NOT NULL,object_key BLOB NOT NULL,kind INTEGER NOT NULL,uri BLOB NOT NULL,name BLOB NOT NULL,size_bytes INTEGER,metadata TEXT,extension BLOB NOT NULL,PRIMARY KEY(namespace,scheme,authority,object_key,kind)) WITHOUT ROWID;
                 CREATE TABLE excluded(seq INTEGER PRIMARY KEY,namespace TEXT NOT NULL,scheme TEXT NOT NULL,authority TEXT NOT NULL,object_key BLOB NOT NULL);")
                 .map_err(sql_error)?;
             guard(&mut db,&c)?;
@@ -45,6 +46,10 @@ impl Listing {
                 directly_ignored: false,
             },
             control,
+            sort_by_extension: sort
+                .terms()
+                .iter()
+                .any(|term| matches!(term, SortTerm::ExtensionAsc | SortTerm::ExtensionDesc)),
         })
     }
     async fn add(
@@ -55,13 +60,14 @@ impl Listing {
         let db = self.db.clone();
         let control = self.control.clone();
         let start = self.summary.ignored;
+        let sort_by_extension = self.sort_by_extension;
         let (added, ignored) = tokio::task::spawn_blocking(move || {
             control.check()?;
             let mut db = db.lock().map_err(|e| error("index-browse-lock", e))?;
             let tx = db.db.transaction().map_err(sql_error)?;
             let mut added = 0;
             let mut insert = tx
-                .prepare("INSERT OR IGNORE INTO entries VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+                .prepare("INSERT OR IGNORE INTO entries VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")
                 .map_err(sql_error)?;
             for entry in entries {
                 control.check()?;
@@ -78,18 +84,24 @@ impl Listing {
                     .map(i64::try_from)
                     .transpose()
                     .map_err(|e| error("index-browse-size", e))?;
+                let extension = if sort_by_extension {
+                    entry.extension()
+                } else {
+                    ""
+                };
                 added += checked(
                     &control,
                     insert.execute(params![
                         entry.id.namespace,
-                        entry.id.scheme,
+                        entry.id.scheme.as_str(),
                         entry.id.authority,
                         entry.id.key.as_bytes(),
                         tag,
                         entry.uri().as_bytes(),
                         entry.name().as_bytes(),
                         size,
-                        wire
+                        wire,
+                        extension.as_bytes()
                     ]),
                 )? as u64;
             }
@@ -105,7 +117,7 @@ impl Listing {
                     insert_excluded.execute(params![
                         (start + n as u64) as i64,
                         id.namespace,
-                        id.scheme,
+                        id.scheme.as_str(),
                         id.authority,
                         id.key.as_bytes()
                     ]),
@@ -134,6 +146,7 @@ impl Listing {
                     SortTerm::SizeAsc=>vec!["(size_bytes IS NULL) ASC","size_bytes ASC"],
                     SortTerm::SizeDesc=>vec!["(size_bytes IS NULL) ASC","size_bytes DESC"],
                     SortTerm::UriAsc=>vec!["uri ASC"], SortTerm::UriDesc=>vec!["uri DESC"],
+                    SortTerm::ExtensionAsc=>vec!["extension ASC"], SortTerm::ExtensionDesc=>vec!["extension DESC"],
                 });
             }
             order.extend(["uri ASC","kind ASC","namespace ASC"]);
@@ -164,7 +177,7 @@ impl IndexListing for Listing {
             tokio::task::spawn_blocking(move || {
                 let db=db.lock().map_err(|e|error("index-browse-lock",e))?;
                 let tag=match kind{IndexEntryKind::Object=>0,IndexEntryKind::Directory=>1,IndexEntryKind::Root=>2};
-                checked(&control,db.db.query_row("SELECT seq FROM ordered WHERE namespace=?1 AND scheme=?2 AND authority=?3 AND object_key=?4 AND kind=?5 LIMIT 1",params![id.namespace,id.scheme,id.authority,id.key.as_bytes(),tag],|r|r.get::<_,i64>(0)).optional()).map(|v|v.map(|v|v as u64))
+                checked(&control,db.db.query_row("SELECT seq FROM ordered WHERE namespace=?1 AND scheme=?2 AND authority=?3 AND object_key=?4 AND kind=?5 LIMIT 1",params![id.namespace,id.scheme.as_str(),id.authority,id.key.as_bytes(),tag],|r|r.get::<_,i64>(0)).optional()).map(|v|v.map(|v|v as u64))
             }).await.map_err(task_error)?
         })
     }
@@ -188,7 +201,7 @@ impl IndexListing for Listing {
                 while let Some(row)=checked(&control,rows.next())? {
                     let wire:Option<String>=row.get(6).map_err(sql_error)?;
                     let id=read_id(row,1)?;
-                    let length=wire.as_ref().map_or(0,String::len)+id.key.len()+id.namespace.len()+id.scheme.len()+id.authority.len();
+                    let length=wire.as_ref().map_or(0,String::len)+id.key.len()+id.namespace.len()+id.scheme.as_str().len()+id.authority.len();
                     if length>MAX_PAGE_BYTES{return Err(error("index-browse-page","one entry exceeds page byte limit"));}
                     if bytes+length>MAX_PAGE_BYTES {break;}
                     let kind=match row.get::<_,i64>(5).map_err(sql_error)?{0=>IndexEntryKind::Object,1=>IndexEntryKind::Directory,2=>IndexEntryKind::Root,_=>return Err(error("index-browse-kind","invalid query result kind"))};
@@ -219,7 +232,7 @@ impl IndexListing for Listing {
                 let mut ids=vec![];let mut next=start;let mut bytes=0;
                 while let Some(row)=checked(&control,rows.next())?{
                     let id=read_id(row,1)?;
-                    let len=id.key.len()+id.scheme.len()+id.namespace.len()+id.authority.len();
+                    let len=id.key.len()+id.scheme.as_str().len()+id.namespace.len()+id.authority.len();
                     if len>MAX_PAGE_BYTES{return Err(error("index-browse-page","one excluded entry exceeds byte limit"));}
                     if bytes+len>MAX_PAGE_BYTES{break;}
                     bytes+=len;next=row.get::<_,i64>(0).map_err(sql_error)? as u64+1;ids.push(id);
@@ -232,7 +245,7 @@ impl IndexListing for Listing {
 fn read_id(row: &rusqlite::Row<'_>, start: usize) -> Result<ObjectId, OperationError> {
     Ok(ObjectId {
         namespace: row.get(start).map_err(sql_error)?,
-        scheme: row.get(start + 1).map_err(sql_error)?,
+        scheme: row.get::<_, String>(start + 1).map_err(sql_error)?.into(),
         authority: row.get(start + 2).map_err(sql_error)?,
         key: String::from_utf8(row.get(start + 3).map_err(sql_error)?)
             .map_err(|e| error("index-browse-key", e))?,
@@ -439,7 +452,7 @@ impl IndexBrowse for SqliteIndex {
         control: BrowseControl,
     ) -> IndexFuture<'a, Box<dyn IndexListing>> {
         Box::pin(async move {
-            let mut out = Listing::new(control).await?;
+            let mut out = Listing::new(control, &request.sort).await?;
             match request.target {
                 BrowseTarget::Roots { ignore } => {
                     let mut cursor = None;

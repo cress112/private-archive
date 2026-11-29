@@ -1,6 +1,19 @@
 import { ScrollView, ListView } from "std-widgets.slint";
-import { Button, LineEdit, ComboBox } from "controls.slint";
-export struct FileRow { name: string, uri: string, kind: string, namespace: string, loaded: bool }
+import { Button, LineEdit, ComboBox, RowCheckBox } from "controls.slint";
+import { OperationForm, SelectionForm, JobPanel, RestoreRow, JobRow, JobProgressRow } from "actions.slint";
+export { RestoreRow, JobRow, JobProgressRow }
+export enum CursorDirection { up, down, left, right }
+export struct FileRow {
+    name: string,
+    uri: string,
+    kind: string,
+    namespace: string,
+    loaded: bool,
+    marked: bool,
+    storage-background: color,
+    filename-color: color,
+    filename-weight: int,
+}
 export struct ColumnData { title: string, scope: string, rows: [FileRow], selected: int, count: string, width: length, scroll-y: length }
 export struct DetailRow { label: string, value: string }
 export struct SettingData { key: string, value: string, effective: string, origin: string, explicit: bool, dirty: bool }
@@ -13,9 +26,14 @@ export component AppWindow inherits Window {
     in property <string> diagnostics;
     in property <[ColumnData]> columns;
     out property <length> row-height: 24px;
-    out property <length> columns-x: columns-scroll.content-x;
+    in-out property <length> columns-x <=> columns-scroll.content-x;
     out property <length> columns-visible-width: columns-scroll.visible-width;
     out property <length> columns-content-width: columns-scroll.content-width;
+    private property <length> column-title-height: 36px;
+    private property <length> column-footer-height: 26px;
+    private property <length> column-scrollbar-space: 14px;
+    out property <length> column-rows-height: columns-scroll.visible-height
+        - root.column-title-height - root.column-footer-height - root.column-scrollbar-space;
     in property <[DetailRow]> details;
     in property <bool> loading: true;
     in property <bool> reconciling;
@@ -28,10 +46,76 @@ export component AppWindow inherits Window {
     in property <[SettingData]> settings;
     in property <bool> sort-open;
     in property <[SortData]> sorts;
+    private property <[string]> sort-labels: ["名前 昇順", "名前 降順", "サイズ 昇順", "サイズ 降順", "URI 昇順", "URI 降順", "拡張子 昇順", "拡張子 降順"];
+    in property <FileRow> selected-item;
+    in property <int> marked-count;
+    in-out property <string> action-name;
+    in property <bool> upload-active;
+    in property <string> upload-label;
+    in-out property <string> upload-name;
+    in property <int> form-kind: -1;
+    in-out property <string> form-source;
+    in-out property <string> form-destination;
+    in-out property <bool> form-recursive;
+    in-out property <string> form-depth;
+    in-out property <string> form-duration;
+    in property <[RestoreRow]> restore-rows;
+    in property <string> form-effective;
+    in property <string> form-error;
+    in property <bool> form-busy;
+    in property <bool> picker-busy;
+    in property <bool> jobs-open;
+    in property <[JobRow]> job-rows;
+    in property <JobRow> job-selected;
+    in property <[string]> job-results;
+    in property <bool> job-previous;
+    in property <bool> job-next;
+    in property <int> confirmation-count;
+    in property <int> active-count;
+    private property <bool> blocked: root.closing || root.settings-open || root.sort-open || root.form-kind >= 0 || root.jobs-open || root.picker-busy || root.form-busy;
+    out property <bool> marked-actions-enabled: root.marked-count > 0 && !root.blocked && !root.loading && !root.upload-active;
     callback select-row(int,int); callback select-top(); callback reload(); callback reconcile(); callback cancel-operation();
+    callback move-cursor(CursorDirection);
     callback open-settings(); callback create-settings(); callback save-settings(); callback close-settings();
     callback edit-setting(int,string); callback reset-setting(int);
     callback open-sort(); callback edit-sort(int,int); callback move-sort(int,int); callback remove-sort(int); callback add-sort(); callback apply-sort(); callback close-sort();
+    callback mark-row(int, int);
+    callback row-action(int, FileRow);
+    callback choose-upload(int);
+    callback cancel-upload();
+    callback submit-selection();
+    callback open-form(int); callback close-form(); callback submit-form(); callback use-selection();
+    callback edit-path(int); callback pick-path(int, int);
+    callback add-restore(bool); callback edit-restore(int, RestoreRow); callback move-restore(int, int);
+    callback open-jobs(); callback close-jobs(); callback select-job(string); callback job-page(int);
+    callback reply-job(bool); callback cancel-job();
+    public function focus-jobs() { job-panel.focus-keyboard(); }
+    forward-focus: browse-keys;
+    changed blocked => { if !root.blocked { browse-keys.focus(); } }
+
+    browse-keys := FocusScope {
+        width: 0px;
+        height: 0px;
+        enabled: !root.blocked;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if root.blocked || event.modifiers.shift || event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+                return reject;
+            }
+            if event.text == Key.UpArrow {
+                root.move-cursor(CursorDirection.up);
+            } else if event.text == Key.DownArrow {
+                root.move-cursor(CursorDirection.down);
+            } else if event.text == Key.LeftArrow {
+                root.move-cursor(CursorDirection.left);
+            } else if event.text == Key.RightArrow {
+                root.move-cursor(CursorDirection.right);
+            } else {
+                return reject;
+            }
+            return accept;
+        }
+    }
     VerticalLayout {
         spacing: 0px;
         Rectangle { height: 104px; background: #ffffff;
@@ -39,28 +123,49 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     Text { text: "Private Archive"; color: #172033; font-size: 20px; font-weight: 600; }
                     Rectangle { horizontal-stretch: 1; }
-                    Button { width: 132px; height: 32px; text: "トップ"; enabled: !root.closing && !root.settings-open && !root.sort-open; clicked => { root.select-top(); } }
-                    Button { width: 132px; height: 32px; text: "ローカル再読込"; enabled: !root.closing && !root.settings-open && !root.sort-open; clicked => { root.reload(); } }
-                    Button { width: 132px; height: 32px; text: "並べ替え"; enabled: !root.closing && !root.settings-open && !root.sort-open; clicked => { root.open-sort(); } }
-                    Button { width: 132px; height: 32px; text: "設定"; enabled: !root.closing && !root.settings-open && !root.sort-open; clicked => { root.open-settings(); } }
+                    Button { width: 132px; height: 32px; text: "トップ"; enabled: !root.blocked; clicked => { browse-keys.focus(); root.select-top(); } }
+                    Button { width: 132px; height: 32px; text: "ローカル再読込"; enabled: !root.blocked; clicked => { browse-keys.focus(); root.reload(); } }
+                    Button { width: 132px; height: 32px; text: "並べ替え"; enabled: !root.blocked; clicked => { root.open-sort(); } }
+                    Button { width: 132px; height: 32px; text: "設定"; enabled: !root.blocked; clicked => { root.open-settings(); } }
                 }
                 HorizontalLayout {
                     Text { text: root.index-label; color: #667085; font-size: 11px; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
                     Text { text: "再帰の深さ"; color: #667085; vertical-alignment: center; }
-                    LineEdit { height: 32px; text <=> root.depth; width: 85px; placeholder-text: "無制限"; enabled: !root.selected-file && !root.reconciling && !root.closing; }
-                    Button { width: 132px; height: 32px; text: "再照合"; enabled: !root.reconciling && !root.loading && !root.closing; clicked => { root.reconcile(); } }
-                    Button { width: 132px; height: 32px; text: "取消"; enabled: root.reconciling && !root.closing; clicked => { root.cancel-operation(); } }
+                    LineEdit { height: 32px; text <=> root.depth; width: 85px; placeholder-text: "無制限"; enabled: !root.selected-file && !root.reconciling && !root.blocked; }
+                    Button { width: 132px; height: 32px; text: "再照合"; enabled: !root.reconciling && !root.loading && !root.blocked; clicked => { browse-keys.focus(); root.reconcile(); } }
+                    Button { width: 132px; height: 32px; text: "取消"; enabled: root.reconciling && !root.blocked; clicked => { browse-keys.focus(); root.cancel-operation(); } }
                 }
+            }
+        }
+        Rectangle { height: 44px; background: #eef2f8;
+            if !root.upload-active: HorizontalLayout { padding-left: 16px; padding-right: 16px; padding-top: 6px; padding-bottom: 6px; spacing: 8px;
+                Button { width: 84px; text: "コピー"; enabled: root.marked-actions-enabled; clicked => { root.row-action(0, {}); } }
+                Button { width: 84px; text: "削除"; enabled: root.marked-actions-enabled; clicked => { root.row-action(1, {}); } }
+                Button { width: 120px; text: "復元要求"; enabled: root.marked-actions-enabled; clicked => { root.row-action(2, {}); } }
+                Button { width: 142px; text: "ローカルからコピー"; enabled: !root.blocked; clicked => { root.choose-upload(0); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { width: 174px; text: root.confirmation-count > 0 ? "削除確認待ち (" + root.confirmation-count + ")" : root.active-count > 0 ? "操作結果 · 実行中 " + root.active-count : "操作結果"; enabled: !root.blocked; clicked => { root.open-jobs(); } }
+            }
+            if root.upload-active: HorizontalLayout { padding-left: 16px; padding-right: 16px; padding-top: 6px; padding-bottom: 6px; spacing: 8px;
+                Text {
+                    text: root.selected-item.loaded && root.selected-item.kind != "object"
+                        ? root.upload-label + " → " + root.selected-item.uri
+                        : root.upload-label + " · 配置先のフォルダかバケットを選択";
+                    color: #34435b; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                }
+                LineEdit { width: 185px; text <=> root.upload-name; placeholder-text: "新しいフォルダの相対パス"; enabled: !root.blocked; }
+                Button { width: 124px; text: "ここにコピー"; enabled: !root.blocked && !root.loading && root.selected-item.loaded && root.selected-item.kind != "object"; clicked => { root.submit-selection(); } }
+                Button { width: 76px; text: "取消"; enabled: !root.blocked; clicked => { root.cancel-upload(); } }
             }
         }
         HorizontalLayout { spacing: 0px;
             columns-scroll := ScrollView { horizontal-stretch: 1;
                 vertical-scrollbar-policy: always-off;
                 content-height: self.visible-height;
-                HorizontalLayout { spacing: 0px; height: columns-scroll.visible-height - 14px;
+                HorizontalLayout { spacing: 0px; height: columns-scroll.visible-height - root.column-scrollbar-space;
                     for column[column-index] in root.columns: Rectangle { width: column.width; background: #ffffff; border-color: #e1e5eb; border-width: 1px;
                         VerticalLayout { spacing: 0px; padding-right: 8px;
-                            Rectangle { height: 36px;
+                            Rectangle { height: root.column-title-height;
                                 Text { x: 12px; width: parent.width - 24px; height: parent.height; text: column.title; color: #667085; font-size: 12px; vertical-alignment: center; overflow: elide; }
                             }
                             ListView {
@@ -68,19 +173,47 @@ export component AppWindow inherits Window {
                                 content-width: self.visible-width;
                                 content-y <=> column.scroll-y;
                                 scrolled => { column.scroll-y = self.content-y; }
-                                for row[row-index] in column.rows: Rectangle { height: root.row-height; background: row-index == column.selected ? #e4edff : area.has-hover ? #f1f5fa : #ffffff;
+                                for row[row-index] in column.rows: Rectangle {
+                                    height: root.row-height;
+                                    background: row.loaded ? row.storage-background : #ffffff;
+                                    border-width: row-index == column.selected ? 2px : area.has-hover ? 1px : 0px;
+                                    border-color: row-index == column.selected ? #425d80 : #718399;
                                     Text { x: 12px; width: 18px; height: parent.height; text: row.kind == "object" ? "·" : "▸"; color: #7387a0; vertical-alignment: center; }
-                                    Text { x: 32px; width: parent.width - 44px; height: parent.height; text: row.name; color: row.loaded ? #27364b : #98a2b3; font-size: 13px; vertical-alignment: center; overflow: elide; }
-                                    area := TouchArea { enabled: row.loaded && !root.closing && !root.settings-open && !root.sort-open; clicked => { root.select-row(column-index,row-index); } }
+                                    Text {
+                                        x: 32px; width: parent.width - 63px; height: parent.height;
+                                        text: row.name;
+                                        color: row.loaded ? row.filename-color : #657287;
+                                        font-weight: row.loaded ? row.filename-weight : 400;
+                                        font-size: 13px; vertical-alignment: center; overflow: elide;
+                                    }
+                                    area := TouchArea { width: parent.width - 28px; enabled: row.loaded && !root.blocked; clicked => { browse-keys.focus(); root.select-row(column-index,row-index); } }
+                                    ContextMenuArea {
+                                        width: parent.width; height: parent.height;
+                                        enabled: row.loaded && !root.blocked && !root.upload-active;
+                                        Menu {
+                                            if row.kind != "root": MenuItem { title: "コピー…"; activated => { root.row-action(0, row); } }
+                                            if row.kind != "root": MenuItem { title: "削除…"; activated => { root.row-action(1, row); } }
+                                            if row.kind != "root": MenuItem { title: "復元要求…"; activated => { root.row-action(2, row); } }
+                                            if row.kind != "root": MenuItem { title: "名前を変更…"; activated => { root.row-action(3, row); } }
+                                            if row.kind != "root": MenuSeparator {}
+                                            MenuItem { title: "URI をコピー"; activated => { root.row-action(4, row); } }
+                                        }
+                                    }
+                                    if row.loaded && row.kind != "root": RowCheckBox {
+                                        x: parent.width - 28px; width: 26px; height: parent.height;
+                                        checked: row.marked; label: row.name;
+                                        enabled: !root.blocked && !root.upload-active;
+                                        toggled => { browse-keys.focus(); root.mark-row(column-index, row-index); }
+                                    }
                                 }
                             }
-                            Rectangle { height: 26px; Text { x: 12px; height: parent.height; text: column.count; color: #98a2b3; font-size: 10px; vertical-alignment: center; } }
+                            Rectangle { height: root.column-footer-height; Text { x: 12px; height: parent.height; text: column.count; color: #98a2b3; font-size: 10px; vertical-alignment: center; } }
                         }
                         Rectangle { x: parent.width - 8px; width: 8px; height: parent.height;
                             background: resize-area.pressed ? #dce6fa : resize-area.has-hover ? #edf2fb : #f6f7f9;
                             Rectangle { x: parent.width - 1px; width: 1px; height: parent.height; background: #e1e5eb; }
                             resize-area := TouchArea {
-                                enabled: !root.closing && !root.settings-open && !root.sort-open;
+                                enabled: !root.blocked;
                                 mouse-cursor: ew-resize;
                                 private property <length> start-x;
                                 private property <length> start-width;
@@ -113,8 +246,8 @@ export component AppWindow inherits Window {
                 }
             }
         }
-        if root.error-message != "": Rectangle { height: 64px; background: #fff0ee;
-            Text { x: 16px; y: 8px; width: parent.width - 32px; height: 48px; text: root.error-message; color: #a32927; wrap: word-wrap; overflow: elide; }
+        if root.error-message != "" || (root.form-kind < 0 && root.form-error != ""): Rectangle { height: 64px; background: #fff0ee;
+            Text { x: 16px; y: 8px; width: parent.width - 32px; height: 48px; text: root.form-kind < 0 && root.form-error != "" ? root.form-error : root.error-message; color: #a32927; wrap: word-wrap; overflow: elide; }
         }
         if root.diagnostics != "": Rectangle { height: 72px; background: #f1f3f6;
             ScrollView { x: 12px; y: 6px; width: parent.width - 24px; height: parent.height - 12px;
@@ -129,12 +262,12 @@ export component AppWindow inherits Window {
         VerticalLayout { padding: 22px; spacing: 12px;
             Text { text: "並べ替え — 上の条件を優先"; color: #27364b; font-size: 17px; }
             for term[index] in root.sorts: HorizontalLayout {
-                ComboBox { height: 32px; min-width: 160px; model: ["名前 昇順", "名前 降順", "サイズ 昇順", "サイズ 降順", "URI 昇順", "URI 降順"]; current-index: term.choice; selected(value) => { root.edit-sort(index,self.current-index); } }
+                ComboBox { height: 32px; min-width: 160px; model: root.sort-labels; current-index: term.choice; selected(value) => { root.edit-sort(index,self.current-index); } }
                 Button { width: 132px; height: 32px; text: "↑"; enabled: index > 0; clicked => { root.move-sort(index,-1); } }
                 Button { width: 132px; height: 32px; text: "↓"; enabled: index + 1 < root.sorts.length; clicked => { root.move-sort(index,1); } }
                 Button { width: 132px; height: 32px; text: "削除"; enabled: root.sorts.length > 1; clicked => { root.remove-sort(index); } }
             }
-            Button { width: 132px; height: 32px; text: "条件を追加"; enabled: root.sorts.length < 3; clicked => { root.add-sort(); } }
+            Button { width: 132px; height: 32px; text: "条件を追加"; enabled: root.sorts.length * 2 < root.sort-labels.length; clicked => { root.add-sort(); } }
             Rectangle { vertical-stretch: 1; }
             HorizontalLayout { Rectangle { horizontal-stretch: 1; }
                 Button { width: 132px; height: 32px; text: "キャンセル"; clicked => { root.close-sort(); } }
@@ -166,5 +299,31 @@ export component AppWindow inherits Window {
                 Button { width: 132px; height: 32px; text: "保存"; enabled: root.settings-exists; clicked => { root.save-settings(); } }
             }
         }
+    }
+    if root.form-kind >= 0 && root.form-kind <= 4: OperationForm {
+        x: 42px; y: 33px; width: root.width - 84px; height: min(root.height - 66px, root.form-kind == 3 ? 560px : 382px);
+        kind: root.form-kind; source <=> root.form-source; destination <=> root.form-destination;
+        recursive <=> root.form-recursive; depth <=> root.form-depth; duration <=> root.form-duration;
+        restore-rows: root.restore-rows; effective: root.form-effective; error: root.form-error;
+        selected: root.selected-item.loaded; marks: root.marked-count; busy: root.form-busy || root.closing; picking: root.picker-busy;
+        edit-path(field) => { root.edit-path(field); } use-selection => { root.use-selection(); }
+        pick(field, mode) => { root.pick-path(field, mode); } add-restore(marked) => { root.add-restore(marked); }
+        edit-restore(index, row) => { root.edit-restore(index, row); } move-restore(index, delta) => { root.move-restore(index, delta); }
+        submit => { root.submit-form(); } close => { root.close-form(); }
+    }
+    if root.form-kind >= 5: SelectionForm {
+        x: (root.width - self.width)/2; y: 66px; width: min(root.width - 84px, 640px); height: self.preferred-height;
+        kind: root.form-kind; targets: root.form-source; error: root.form-error;
+        value <=> root.action-name; duration <=> root.form-duration;
+        busy: root.form-busy || root.picker-busy || root.closing;
+        close => { root.close-form(); } submit => { root.submit-selection(); }
+        choose(mode) => { root.choose-upload(mode); }
+    }
+    job-panel := JobPanel {
+        visible: root.jobs-open;
+        x: 42px; y: 33px; width: root.width - 84px; height: root.height - 66px;
+        jobs: root.job-rows; selected: root.job-selected; rows: root.job-results; previous: root.job-previous; next: root.job-next;
+        select-job(id) => { root.select-job(id); } page(direction) => { root.job-page(direction); }
+        reply(approved) => { root.reply-job(approved); } cancel => { root.cancel-job(); } close => { root.close-jobs(); }
     }
 }

@@ -1,6 +1,6 @@
 # P1-04 / P1-05 S3 adapter検証記録
 
-2026-11-15。対象はinfraの読み取り・保存adapterとsyncの逐次本文port。[転送計画](archived/TRANSFER_VALIDATION.md)に従う。CLIのcp接続・全対象manifest・S3→S3 copy・大容量受入の完了記録ではない。
+2026-11-15。対象はinfraの読み取り・保存adapterとsyncの逐次本文port。[転送計画](TRANSFER_VALIDATION.md)に従う。CLIのcp接続・全対象manifest・S3→S3 copy・大容量受入の完了記録ではない。
 
 
 後続P1-06〜P1-08のS3間コピー・index/manifest・コア接続は [追加検証記録](CORE_COPY_VALIDATION.md) を参照。本書の39件はP1-04/P1-05時点の結果。
@@ -24,7 +24,7 @@
 
 macOS 12.7.6 / x86_64、Rust 1.99.1。aws-sdk-s3 1.159.0、aws-config 1.13.2、aws-sdk-sts 1.126.0、aws-smithy-runtime 1.16.3。依存はCargo.lockで固定。HTTP/TLSのfeature treeはhyper/rustls/aws-lc-rs。S3 adapterを含むtest executableの`otool -L`はSecurity/CoreFoundation/libiconv/libSystemのみで、追加の共有ライブラリはない。C/assemblyのビルド環境は必要。古いmacOS linkerがaws-lcのSHA3 assemblyのcompact-unwind警告を出したが、リンクと全試験は成功した。ARM/Linuxの実機検証は未実施。
 
-Dockerのimage digest・固定ダミー認証・volume構成は[fixture手順](../tests/s3/README.md)を参照。試験では`http://127.0.0.1:18333`の`private-archive-test`だけを使い、実行別prefixを削除する。
+Dockerのimage digest・固定ダミー認証・volume構成は[fixture手順](test-recipes/S3.md)を参照。試験では`http://127.0.0.1:18333`の`private-archive-test`だけを使い、実行別prefixを削除する。
 
 ```bash
 cargo test --workspace --all-features --locked -- --include-ignored

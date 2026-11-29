@@ -1,6 +1,6 @@
 # Phase 2の実装・検証記録
 
-要件は[全体要件](archived/REQUIREMENTS.md)、実装方式は[詳細設計](archived/PHASE2_3_DESIGN.md)、作業状態は[TASKS](archived/TASKS.md)を正本とする。Phase 1の結果は[従来の検証記録](PHASE1_VALIDATION.md)に分ける。実AWSは最終Phase 3まで使用しない。
+要件は[全体要件](REQUIREMENTS.md)、実装方式は[詳細設計](PHASE2_3_DESIGN.md)、作業状態は[TASKS](TASKS.md)を正本とする。Phase 1の結果は[従来の検証記録](PHASE1_VALIDATION.md)に分ける。実AWSは最終Phase 3まで使用しない。
 
 2026-11-22現在、P2-03〜13を実装・検証済みで、Phase 2は完了した。次はPhase 3のGUI実装。以下は各段階で確認した内容の記録で、後続タスクへ残した事項は後の節で更新する。
 
@@ -53,7 +53,7 @@ syncのReconcileEngineはLoaderとIndexWriteだけを受け、IndexReadを対象
 
 `CARGO_TARGET_DIR=target/p2 cargo test --locked -p archive-infra --test reconcile`で5件成功。新規発見と更新/範囲内削除、同版の属性保持、正常空と完全一致の不存在、全件ignore/直接ignoreで照会0回、後続ページ失敗/権限/取消/不正なprovider応答、観測/finishの必須index異常での部分反映保持を確認した。本文openは0回、エラー後の次の対象処理も0回。
 
-fixture版CLIのRustテスト15件が成功。`tests/s3/reconcile.py`で実CLIとSDKをloopback HTTPへ接続し、11項目が成功した。prefix/HEAD対象の限定、隠し名、深さ、外部追加/削除、正常空、全件ignore、後続ページ500、403、完全一致404、直接ignore時のHTTP 0回、応答待機中のCtrl+Cを確認した。通常lsのAPI 0回、エラー後の再試行なし、部分反映と未取得記録の保持も確認した。[機械可読結果](validation/p2-reconcile.json)。実AWSリクエストは0回。
+fixture版CLIのRustテスト15件が成功。`tests/s3/reconcile.py`で実CLIとSDKをloopback HTTPへ接続し、11項目が成功した。prefix/HEAD対象の限定、隠し名、深さ、外部追加/削除、正常空、全件ignore、後続ページ500、403、完全一致404、直接ignore時のHTTP 0回、応答待機中のCtrl+Cを確認した。通常lsのAPI 0回、エラー後の再試行なし、部分反映と未取得記録の保持も確認した。[機械可読結果](../validation/p2-reconcile.json)。実AWSリクエストは0回。
 
 この段階のCLIの明示再照合ではローカルindexを要求し、S3ファイル取得/保存は次のP2-06で接続した。この段階ではPhase 2全体は未完了だった。
 
@@ -67,14 +67,14 @@ syncへIndexFileStore/IndexFileSession、indexへSnapshotImport/IndexDatabaseを
 | --- | --- |
 | infraのimport/sqlite/reconcile/browse結合検証 | 24件成功（import新規3・既存21） |
 | fixture版CLI Rustテスト | 15件成功 |
-| tests/s3/index_files.py | 13項目成功、[結果](validation/p2-index-files.json) |
+| tests/s3/index_files.py | 13項目成功、[結果](../validation/p2-index-files.json) |
 | tests/s3/reconcile.py | 既存11項目成功 |
 | 通常版CLI/configのRustテスト | 24件成功（CLI14・config10） |
 | clippy（全target、fixture有効、警告をエラー化）とfmt | 成功。既知のApple linker_messagesだけ除外 |
 
 importでは600件のページ境界、同時更新保持、次回実行で前回未送信分を保護しないこと、不正な後続ページで部分反映を保持して未受信行を削除しないこと、取消/破棄/再利用を確認した。HTTPでは初回lsのAPI 0回、条件付き新規作成と上書き、dirty working DBと304の分離、hash不整合、外部ツール相当のDB単体の双方向移動、412と500の再試行なし、部分失敗/Ctrl+C後の一度だけの保存、取得失敗/保存失敗でもcp成功、破損DBの非置換、変更0件時のPUT 0回、所有者だけの権限を確認した。
 
-実AWSリクエストは0回。単一PUTのインデックスsnapshot上限5 GiBは[導入手順](CLI_SETUP.md)に明記した。多重プロセスの総合試験・移行・100万件/RSSはP2-10〜12に残り、使用中S3インデックスのcp/rm/restore対象からの共通拒否はP2-09で接続する。Phase 2全体の完了を意味しない。
+実AWSリクエストは0回。単一PUTのインデックスsnapshot上限5 GiBは[導入手順](../CLI_SETUP.md)に明記した。多重プロセスの総合試験・移行・100万件/RSSはP2-10〜12に残り、使用中S3インデックスのcp/rm/restore対象からの共通拒否はP2-09で接続する。Phase 2全体の完了を意味しない。
 
 最終通常バイナリはtarget/p2/debug/private-archive、fixtureバイナリはtarget/p2-fixtures/private-archive。通常版が--test-endpointを拒否し、fixture版のcfgは同引数を受理しつつ設定/インデックスを作らないことも確認した。配布済みのPhase 1成果物は変更していない。
 
@@ -86,7 +86,7 @@ RestoreDays、URI単位の再帰/深さparser、RestoreEngine/RemoteRestore/Obje
 | --- | --- |
 | infraのrestore/object_plan結合検証 | 8件成功（restore6・manifest2） |
 | fixture版CLI Rustテスト | 18件成功（新規parser2・CLI1を含む） |
-| tests/s3/restore.py | 13項目成功、[結果](validation/p2-restore.json) |
+| tests/s3/restore.py | 13項目成功、[結果](../validation/p2-restore.json) |
 | clippy 全targets/fixture有効、fmt | 成功（既知のApple linker_messagesだけ除外） |
 
 600件の全体順・重複排除、後の重複観測で判明した復元中/状態不明による要求0回、128KiBレコード上限、終了時manifest破棄、全URI解決後の不適格検査、未知のみHEAD・照会失敗/依然未知で要求0回、古いindexの復元済み状態を判断に使わないこと、index不能でも受付成功、部分失敗/取消で次の要求を送らず受付済み反映/出力を残すことを確認した。
@@ -107,7 +107,7 @@ RemoveEngine/RemoteRemove/RemoveObserverを追加し、独立DiskObjectsで全�
 | --- | --- |
 | infraのremove結合検証 | 4件成功 |
 | fixture版CLI Rustテスト | 19件成功（rmのhelp/解析追加1件を含む） |
-| tests/s3/remove.py | 12項目成功、[結果](validation/p2-remove.json) |
+| tests/s3/remove.py | 12項目成功、[結果](../validation/p2-remove.json) |
 | clippy 全targets/fixture有効、fmt | 成功（既知のApple linker_messagesだけ除外） |
 
 coreでは実ストア全件解決後の確認1回/件数/合計/キー順、ignore保持、確認拒否・後続列挙失敗・全件ignoreの削除0回、最初の削除失敗/取消で次の要求を止めること、確認済み結果だけの出力/記録削除、最後の記録とルートの消滅、index不能でもデータ削除成功を確認した。
@@ -128,9 +128,9 @@ cpの全件ignore/空範囲を終了1へそろえ、再帰ignore個別debug・�
 | --- | --- |
 | `cargo test --locked --workspace --all-features`（target/p2） | 118件成功、Docker専用3件は通常実行ではignored |
 | fixture版CLI Rustテスト | help更新後も19件成功 |
-| `tests/s3/cli_contract.py` | 17項目成功、[結果](validation/p2-cli-contract.json) |
-| `tests/s3/guards.py` | 5項目成功、[結果](validation/p2-guards.json) |
-| `tests/s3/faults.py` | 既存15項目成功、[結果](validation/p2-copy-faults.json) |
+| `tests/s3/cli_contract.py` | 17項目成功、[結果](../validation/p2-cli-contract.json) |
+| `tests/s3/guards.py` | 5項目成功、[結果](../validation/p2-guards.json) |
+| `tests/s3/faults.py` | 既存15項目成功、[結果](../validation/p2-copy-faults.json) |
 | index_files/reconcile HTTP再確認 | 13/11項目成功 |
 | workspace全targets/all-features clippy・fmt | 成功。既知のApple linker_messagesのみ除外 |
 
@@ -142,7 +142,7 @@ snapshot生成futureを破棄した場合はqueued/running backupも停止する
 
 ## P2-10: 複数プロセスの同時利用（2026-11-22、完了）
 
-`tests/s3/concurrency.py`で独立CLIプロセスの6項目が成功した。[結果](validation/p2-concurrency.json)。別プロセスのGETを停止中でもローカルlsと別対象のcpが完了し、取込開始後に書かれた行が古いsnapshotの取込/削除照合から保護される。古いETagによる保存は1回だけ412で失敗する。次の実行では新しく取得した写しを使い、前回未送信の変更を再生しない。4つの同時lsは同じ記録をS3 API 0回で返した。
+`tests/s3/concurrency.py`で独立CLIプロセスの6項目が成功した。[結果](../validation/p2-concurrency.json)。別プロセスのGETを停止中でもローカルlsと別対象のcpが完了し、取込開始後に書かれた行が古いsnapshotの取込/削除照合から保護される。古いETagによる保存は1回だけ412で失敗する。次の実行では新しく取得した写しを使い、前回未送信の変更を再生しない。4つの同時lsは同じ記録をS3 API 0回で返した。
 
 同一ETagを取得した2つのcpは両方のデータ保存が成功し、インデックス保存は1つだけ成功、もう1つはwarningで終わる。全操作の排他・自動マージ・再試行を追加していない。既存SQLite結合テストでも、独立2プロセスの同時初期化/参照/計100件書込を確認済み。
 
@@ -152,7 +152,7 @@ snapshot生成futureを破棄した場合はqueued/running backupも停止する
 
 ## P2-11: CLIの移植・同一形式DBの移行（2026-11-22、完了）
 
-現在のx86_64 macOSで通常版/fixture版を実行し、Linux ARM64版をDockerエミュレーションで実行した。ARM macOSは公式資料と固定依存版の互換性調査とする。[移植性の詳細](PORTABILITY_VALIDATION.md)、[実行結果](validation/p2-portability.json)。
+現在のx86_64 macOSで通常版/fixture版を実行し、Linux ARM64版をDockerエミュレーションで実行した。ARM macOSは公式資料と固定依存版の互換性調査とする。[移植性の詳細](PORTABILITY_VALIDATION.md)、[実行結果](../validation/p2-portability.json)。
 
 ARMを含む5項目で、共有設定/相対保存先、3方向cp、隠し名、一覧/ソート、再照合、閉じた通常DBの外部転送によるlocal→S3→local、外部追加/削除、rmと最後のルート消滅、破損DBを保持して新しい保存先へ明示再照合する経路を確認した。S3から戻したDBを両側で開き、記録とqueried_atが一致した。テスト用prefixは後始末済み。
 
@@ -164,12 +164,12 @@ MacのotoolとARMのlddで、追加のSQLite/TLS共有ライブラリへの依�
 | --- | --- |
 | 最終workspace `cargo test --locked --workspace --all-features -- --include-ignored` | 126件成功、ignored 0件。Docker専用3件と後始末の追加回帰4件を含む |
 | workspace全targets/all-features clippy、fmt | 成功。既知のApple linker_messagesのみclippyで除外 |
-| 実CLIの1万/10万/100万件一覧 | 通常表示/size-asc,name-desc JSONの全6ケースで全件数・全体順序を逐次検証し成功。[結果](validation/p2-scale-listing.json) |
-| 模擬ストアの再照合・rm・restore | 1万/10万/100万件の全9ケースで解決件数・順序・処理・後始末が成功。[結果](validation/p2-scale-operations.json) |
-| S3インデックス取得/保存 | HTTP 13項目成功。[結果](validation/p2-index-files.json) |
-| 再照合/復元/削除 | HTTP・PTYの11/13/12項目成功。[再照合](validation/p2-reconcile.json)・[復元](validation/p2-restore.json)・[削除](validation/p2-remove.json) |
-| 共通CLI契約/使用中S3インデックス保護/既存cp障害 | 17/5/15項目成功。[共通契約](validation/p2-cli-contract.json)・[保護](validation/p2-guards.json)・[障害](validation/p2-copy-faults.json) |
-| 複数プロセス | 6項目成功。[結果](validation/p2-concurrency.json) |
+| 実CLIの1万/10万/100万件一覧 | 通常表示/size-asc,name-desc JSONの全6ケースで全件数・全体順序を逐次検証し成功。[結果](../validation/p2-scale-listing.json) |
+| 模擬ストアの再照合・rm・restore | 1万/10万/100万件の全9ケースで解決件数・順序・処理・後始末が成功。[結果](../validation/p2-scale-operations.json) |
+| S3インデックス取得/保存 | HTTP 13項目成功。[結果](../validation/p2-index-files.json) |
+| 再照合/復元/削除 | HTTP・PTYの11/13/12項目成功。[再照合](../validation/p2-reconcile.json)・[復元](../validation/p2-restore.json)・[削除](../validation/p2-remove.json) |
+| 共通CLI契約/使用中S3インデックス保護/既存cp障害 | 17/5/15項目成功。[共通契約](../validation/p2-cli-contract.json)・[保護](../validation/p2-guards.json)・[障害](../validation/p2-copy-faults.json) |
+| 複数プロセス | 6項目成功。[結果](../validation/p2-concurrency.json) |
 
 一覧の最大RSS（macOS time -l、bytes）:
 
@@ -189,11 +189,11 @@ MacのotoolとARMのlddで、追加のSQLite/TLS共有ライブラリへの依�
 
 全ケースで512MiB以下、10万→100万件の増分64MiB以下を満たした。最大値は一覧JSONの39,038,976 bytes（約37.2MiB）。処理時間はdebugビルドと同時実行負荷を含み、実機の速度保証には使わない。
 
-再照合は実SQLiteの全件反映/検索/snapshot生成・検査を通し、rm/restoreは実DiskObjectsの全件解決・事前検査・順序・全件操作・破棄を通した。rm/restoreのインデックスは件数だけのfake、実データ操作は本文なしfakeで、100万件のHTTP要求や本文は生成していない。テスト側も全件を配列へ保持しない。[再現手順](../tests/portability/README.md)。
+再照合は実SQLiteの全件反映/検索/snapshot生成・検査を通し、rm/restoreは実DiskObjectsの全件解決・事前検査・順序・全件操作・破棄を通した。rm/restoreのインデックスは件数だけのfake、実データ操作は本文なしfakeで、100万件のHTTP要求や本文は生成していない。テスト側も全件を配列へ保持しない。[再現手順](test-recipes/PORTABILITY.md)。
 
 大件数検証で見つけた2点を修正した。
 
-- SQLite 3.54.1でprefix下限とcursor下限を併記すると、弱いprefix下限から毎ページ既読行を走査していた。有効な下限を1つだけ渡す方式へ変え、実2万件の先頭/末尾付近のqueryが両方6,400 VMステップとなる回帰テストで確認した。[診断と回帰結果](validation/p2-keyset-plan.json)。
+- SQLite 3.54.1でprefix下限とcursor下限を併記すると、弱いprefix下限から毎ページ既読行を走査していた。有効な下限を1つだけ渡す方式へ変え、実2万件の先頭/末尾付近のqueryが両方6,400 VMステップとなる回帰テストで確認した。[診断と回帰結果](../validation/p2-keyset-plan.json)。
 - 100万件rmの初回は、データ操作後の一時DB破棄が3秒を超えて失敗した。rm/restoreの破棄を共通停止予算内の最大47秒へそろえ、最後の終了処理へ3秒を残した。仮想時間で4秒の破棄成功、最初の停止から44秒経過時の残3秒打切り、停止予算の非更新を確認した。待機を放棄した後のDropも無制限にjoinしない。意図的にworkerを止める回帰テストと、修正版の100万件rm/restoreで後始末完了を確認した。
 
 修正前の途中/失敗計測は最終受入へ含めない。通常版とfixture版を分けて保存し、同じCargo出力先でbuildとCLI実行試験を並行しない。
@@ -202,10 +202,10 @@ MacのotoolとARMのlddで、追加のSQLite/TLS共有ライブラリへの依�
 
 ## P2-13: CLI運用と導入手順（2026-11-22、完了）
 
-Macの小容量運用/移行は5項目成功した。[結果](validation/p2-workflow-mac.json)。ARMを含む同じ経路もP2-11で確認した。cfg init→archive cp→ローカル状態→restore受付→テスト側の外部完了→古いローカル状態→明示reconcile→取得/内容照合→rm→空ルートの1フローもMac/ARMの両方で成功した。[Mac](validation/p2-workflow-restore.json)・[ARM](validation/p2-workflow-restore-arm64.json)。POST/DELETEは各1回、自動ポーリングは0回。Deep Archiveの実サービス挙動をSeaweedFSが再現したという結果ではない。
+Macの小容量運用/移行は5項目成功した。[結果](../validation/p2-workflow-mac.json)。ARMを含む同じ経路もP2-11で確認した。cfg init→archive cp→ローカル状態→restore受付→テスト側の外部完了→古いローカル状態→明示reconcile→取得/内容照合→rm→空ルートの1フローもMac/ARMの両方で成功した。[Mac](../validation/p2-workflow-restore.json)・[ARM](../validation/p2-workflow-restore-arm64.json)。POST/DELETEは各1回、自動ポーリングは0回。Deep Archiveの実サービス挙動をSeaweedFSが再現したという結果ではない。
 
-[導入・設定・認証・操作・破損時の新しい保存先選択・端末移行手順](CLI_SETUP.md)を更新した。既存の外部ラッパーはリポジトリ版と同一で、更新済み通常版のhelpに全Phase 2サブコマンドを表示できることを確認した。
+[導入・設定・認証・操作・破損時の新しい保存先選択・端末移行手順](../CLI_SETUP.md)を更新した。既存の外部ラッパーはリポジトリ版と同一で、更新済み通常版のhelpに全Phase 2サブコマンドを表示できることを確認した。
 
-通常版をtarget/bin/private-archive、fixture版をtarget/fixtures/private-archiveへatomicに配置し、検証済みstaging成果物とのSHA-256一致を確認した。[ソース/成果物のハッシュ](validation/p2-artifacts.json)。以前の実行ファイルはtarget/previous-bin・target/previous-fixturesへ控えてある。ARMのfixture成果物はtarget/arm64/private-archive-fixtures。通常版とfixture版を取り違えないよう、通常版が検証専用引数を終了2で拒否することも確認した。
+通常版をtarget/bin/private-archive、fixture版をtarget/fixtures/private-archiveへatomicに配置し、検証済みstaging成果物とのSHA-256一致を確認した。[ソース/成果物のハッシュ](../validation/p2-artifacts.json)。以前の実行ファイルはtarget/previous-bin・target/previous-fixturesへ控えてある。ARMのfixture成果物はtarget/arm64/private-archive-fixtures。通常版とfixture版を取り違えないよう、通常版が検証専用引数を終了2で拒否することも確認した。
 
 実AWSは[最終検証計画](FINAL_AWS_VALIDATION_PLAN.md)に従いP3-11だけで使う。今回Terraformの適用・AWSリクエスト・role/user変更は行っていない。正式バケットcress-archived-dataの利用可否で再考する条件、費用上限、テストデータだけを削除しrole/user/IaCを運用へ残す方針を維持する。GUIはPhase 3へ残る。

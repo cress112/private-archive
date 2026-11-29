@@ -1,5 +1,7 @@
 //! Shared row budget, independent of the widget toolkit.
-use std::collections::VecDeque;
+use crate::row_style::RowStyle;
+use archive_index::IndexEntry;
+use std::{collections::VecDeque, time::SystemTime};
 pub const ROW_CACHE_BUDGET: usize = 32 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -7,6 +9,18 @@ pub struct Row {
     pub uri: String,
     pub kind: String,
     pub namespace: String,
+    pub style: RowStyle,
+}
+impl Row {
+    pub fn from_entry(entry: &IndexEntry, now: SystemTime) -> Self {
+        Self {
+            name: entry.name().to_owned(),
+            uri: entry.uri(),
+            kind: entry.kind.as_str().to_owned(),
+            namespace: entry.id.namespace.clone(),
+            style: RowStyle::for_entry(entry, now),
+        }
+    }
 }
 pub struct Page {
     pub generation: u64,

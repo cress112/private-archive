@@ -1,6 +1,6 @@
 # Phase 1 検証記録
 
-2026-11-16。P1-09〜P1-15の成果と受入範囲を記録する。前段は[コピーコア・SQLite検証](CORE_COPY_VALIDATION.md)、契約は[転送計画](archived/TRANSFER_VALIDATION.md)、操作は[CLI導入手順](CLI_SETUP.md)。
+2026-11-16。P1-09〜P1-15の成果と受入範囲を記録する。前段は[コピーコア・SQLite検証](CORE_COPY_VALIDATION.md)、契約は[転送計画](TRANSFER_VALIDATION.md)、操作は[CLI導入手順](../CLI_SETUP.md)。
 
 ## 属性・後始末・CLI
 
@@ -33,7 +33,7 @@
 | 単一PUTの応答待ち中にSIGINT、そのまま応答喪失 | **30.013秒でUnknown・終了130**、送信1回、成功出力なし |
 | stdout pipe切断 | コピー確定後にエラー、宛先indexの成功記録は保持 |
 
-実DockerのCLI試験で、再帰の末尾slash配置・深さ1・設定ignore・空指定の全置換・local/S3上書き・宛先ignore時GETなし・ignore済みsymlink・symlink/FIFO拒否を確認した。1MiBでは3方向と各取得のSHA256/mtime ns/modeが一致した。[機能8項目と1MiBの生データ](validation/phase1-functional.json)を保存した。
+実DockerのCLI試験で、再帰の末尾slash配置・深さ1・設定ignore・空指定の全置換・local/S3上書き・宛先ignore時GETなし・ignore済みsymlink・symlink/FIFO拒否を確認した。1MiBでは3方向と各取得のSHA256/mtime ns/modeが一致した。[機能8項目と1MiBの生データ](../validation/phase1-functional.json)を保存した。
 
 ```bash
 cargo test --workspace --all-features --locked -- --include-ignored
@@ -73,7 +73,7 @@ Rust/CLI/Docker試験のためだけのPython、uv、Dockerは製品実行時の
 
 測定期間（UTC）: `2026-11-16T14:02:21.205864+00:00`〜`2026-11-16T14:17:46.437792+00:00`。macOS-12.7.6-x86_64-i386-64bit-Mach-O / x86_64 / rustc 1.99.1 (58cf8f9c3 2026-10-13)。実同時要求峰値は4。
 
-fixture binary SHA256: `f80d41dd896787abf37cff58e43e3ffdaa2b2881b83b7cc607fcc9ea6135dedf`。SDK/DB版・source/Cargo.lock hash・image digest・VM disk・全partの記録は [生データ](validation/phase1-large.json)。障害試験は [15項目の結果](validation/phase1-faults.json)。
+fixture binary SHA256: `f80d41dd896787abf37cff58e43e3ffdaa2b2881b83b7cc607fcc9ea6135dedf`。SDK/DB版・source/Cargo.lock hash・image digest・VM disk・全partの記録は [生データ](../validation/phase1-large.json)。障害試験は [15項目の結果](../validation/phase1-faults.json)。
 
 計測はloopback HTTP proxyが本文を64KiBずつ転送し、実際の要求数・part番号/range・wire bytesを記録する。CLIは`wait4`の最大RSS、serverは1秒間隔で採取した`/proc/1/status`のVmRSS、local一時ファイルのallocated bytes・host最低空き・Docker VMのused/freeも別に記録する。SDK/DB/Rust版、OS/CPU、image digest、source/Cargo.lock/binaryのSHA256、UTC日時とfixture namespaceをJSONへ残す。
 
@@ -89,9 +89,9 @@ uv run --script tests/s3/acceptance.py \
 
 ## Terraform・ラッパー
 
-Terraform 1.17.1 / AWS provider 6.73.0の定義はinit（backendなし）・fmt・validate成功。バケット/IAM/Lifecycleは[構成説明](../terraform/environments/main/README.md)のとおり。実AWSのplan/applyは未実施。キーをTerraformで作成・記録しない。
+Terraform 1.17.1 / AWS provider 6.73.0の定義はinit（backendなし）・fmt・validate成功。バケット/IAM/Lifecycleは[構成説明](../../terraform/environments/main/README.md)のとおり。実AWSのplan/applyは未実施。キーをTerraformで作成・記録しない。
 
-ラッパーのプロジェクト内成果物と[初回設定](CLI_SETUP.md)を用意し、dummy executableで直接実行/source・既定/別profile・引数引用・credential除去・親環境・終了コードを検証した。呼出し元のAWS変数がreadonlyでも、`env -u`で子プロセスの認証情報を除去できることを確認した。通常CLIの実`--help`もラッパー経由で起動できた。外部配置先はユーザ確認により`20240810_shell-scripts/bash/commands/private-archive.sh`へ確定し、同一ファイルを追加した。既存の他ファイル・親shellの設定は変更していない。
+ラッパーのプロジェクト内成果物と[初回設定](../CLI_SETUP.md)を用意し、dummy executableで直接実行/source・既定/別profile・引数引用・credential除去・親環境・終了コードを検証した。呼出し元のAWS変数がreadonlyでも、`env -u`で子プロセスの認証情報を除去できることを確認した。通常CLIの実`--help`もラッパー経由で起動できた。外部配置先はユーザ確認により`20240810_shell-scripts/bash/commands/private-archive.sh`へ確定し、同一ファイルを追加した。既存の他ファイル・親shellの設定は変更していない。
 
 ## 未確認範囲
 

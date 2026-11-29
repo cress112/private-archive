@@ -189,6 +189,7 @@ impl WriteSession for LocalWriteSession {
             self.bytes = bytes;
             cancel.check("write")?;
             self.state = State::Active;
+            cancel.transfer_bytes(chunk.len() as u64);
             Ok(())
         })
     }
@@ -203,6 +204,7 @@ impl WriteSession for LocalWriteSession {
             self.active()?;
             self.state = State::Failed;
             cancel.check("finish")?;
+            cancel.verifying_transfer();
             if !body_complete {
                 return Err(self.integrity("body EOF has not been observed"));
             }

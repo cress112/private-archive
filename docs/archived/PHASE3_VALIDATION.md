@@ -23,14 +23,14 @@ Rustの起動契約テストと、現在のmacOS 12.7.6/x86_64の実ウィンド
 
 network trap、metadata endpointのloopback指定、ダミーのcredential_processを一時HOMEとともに使い、S3と認証を含む要求0回を確認する。設定・インデックスはすべて一時ディレクトリで作り、実AWSと利用者の設定/DBへ接続しない。
 
-起動接続のRustテスト8件、実ウィンドウの9ケース、配置済みCLIとの設定/参照の共用確認、静的チェックがすべて成功した。[再現手順](../tests/gui/README.md)、[起動・利用方法](../crates/gui/README.md)を参照。
+起動接続のRustテスト8件、実ウィンドウの9ケース、配置済みCLIとの設定/参照の共用確認、静的チェックがすべて成功した。[再現手順](test-recipes/GUI.md)、[起動・利用方法](../GUI.md)を参照。
 
 根拠: [Slint 1.19のCargo features](https://docs.slint.dev/latest/docs/rust/slint/docs/cargo_features/)、[Winit/software](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/)、[Window snapshot API](https://docs.slint.dev/latest/docs/rust/slint/struct.Window/#method.take_snapshot)。
 
 
 ### 現在Macでの起動・描画結果
 
-macOS 12.7.6/x86_64でSlint 1.19.0のWinit/softwareを実行し、各ケースで1000×620の可視ウィンドウと描画snapshotを確認した。[機械可読結果](validation/p3-startup.json)を参照。
+macOS 12.7.6/x86_64でSlint 1.19.0のWinit/softwareを実行し、各ケースで1000×620の可視ウィンドウと描画snapshotを確認した。[機械可読結果](../validation/p3-startup.json)を参照。
 
 | ケース | 結果 |
 | --- | --- |
@@ -46,7 +46,7 @@ macOS 12.7.6/x86_64でSlint 1.19.0のWinit/softwareを実行し、各ケース�
 
 全9ケースでstdoutへ診断を混ぜず、通常の閉じる要求で終了した。配置済みCLIの `cfg init`・5項目の `cfg set`・保存値/一時上書きの `cfg get`（計8操作）から生成した共有TOMLもGUIで使用し、CLIの `ls --json` と同じ2バケットを表示した。HTTP trapの受付0、ダミーcredential_processの実行0、実AWSアクセス0。設定・DB・認証用ファイルは一時HOME配下だけを使用した。
 
-描画例: [空の初回画面](validation/p3-startup-empty.png)、[バケット2件](validation/p3-startup-populated.png)、[破損の診断](validation/p3-startup-error.png)。配置済み通常版は `target/bin/private-archive-gui`、テスト版は `target/p3-fixtures/private-archive-gui`。[成果物ハッシュ](validation/p3-artifacts.json)を記録した。Phase 2で配置したCLI/fixtureのハッシュは変わっていない。
+描画例: [空の初回画面](../validation/p3-startup-empty.png)、[バケット2件](../validation/p3-startup-populated.png)、[破損の診断](../validation/p3-startup-error.png)。配置済み通常版は `target/bin/private-archive-gui`、テスト版は `target/p3-fixtures/private-archive-gui`。[成果物ハッシュ](../validation/p3-artifacts.json)を記録した。Phase 2で配置したCLI/fixtureのハッシュは変わっていない。
 
 通常GUIの `--help`、不正引数の終了2、テスト専用引数の拒否も確認し、これらの引数処理だけでは設定・DBファイルを作らない。`otool -L` でリンク先がmacOS標準ライブラリ/frameworkだけであることを確認し、追加のDB/TLS共有ライブラリ、Qt/Skiaの導入を要求しない。Linux ARM64 GUIとARM macOS/.appの最終確認はP3-09/P3-10に残す。
 
@@ -89,9 +89,9 @@ Apple linkerのAWS-LC由来compact-unwind警告はPhase 2と同じ既知の2シ�
 
 機械可読結果と配置済み成果物のハッシュ:
 
-- [起動9ケース](validation/p3-08-startup.json)
-- [実画面の操作結果](validation/p3-08-workflow.json)
-- [Docker S3との共用](validation/p3-08-docker.json)
+- [起動9ケース](../validation/p3-08-startup.json)
+- [実画面の操作結果](../validation/p3-08-workflow.json)
+- [Docker S3との共用](../validation/p3-08-docker.json)
 
 .app/ラッパーはP3-09、Linux ARM64 GUI・最大100万件/RSSの総合受入はP3-10、実AWSの最終試験はP3-11に残す。
 
@@ -99,12 +99,12 @@ Apple linkerのAWS-LC由来compact-unwind警告はPhase 2と同じ既知の2シ�
 ### 最終候補と導入
 
 - GUIの最終テスト16件成功、fmt成功。workspace全体の全target/all-features Clippyを `-D warnings -A linker_messages` で確認した。除外は従来のApple/AWS-LC compact-unwind警告のみ。
-- [成果物とsource SHA-256](validation/p3-08-artifacts.json): 通常版 `target/bin/private-archive-gui` と、Docker/HTTP試験版 `target/p3-08-fixtures/private-archive-gui` を分離。通常版は検証専用引数を拒否する。旧P3-03通常版は `target/previous-p3-03/private-archive-gui` へ退避し、旧ハッシュも保持した。CLIの配置済み2本はPhase 2時のハッシュを維持する。
+- [成果物とsource SHA-256](../validation/p3-08-artifacts.json): 通常版 `target/bin/private-archive-gui` と、Docker/HTTP試験版 `target/p3-08-fixtures/private-archive-gui` を分離。通常版は検証専用引数を拒否する。旧P3-03通常版は `target/previous-p3-03/private-archive-gui` へ退避し、旧ハッシュも保持した。CLIの配置済み2本はPhase 2時のハッシュを維持する。
 - ネイティブの操作15ケースを最新候補で再実行した。特にボタンはポインタの押下/解放、入力欄はキー入力で開く/編集/保存/再読取まで確認し、UIコールバックだけの検証とは別に記録した。
 - 最初の取消期限を、ウィンドウを閉じる処理・イベントループ後のworker待機でも取り直さないことを確認した。繰り返し取消が完了表示を「取消中」へ戻さないことも確認した。
 - 実画面の通信待ち中の選択/取消と、実Docker S3の最後のバケット消滅を確認した。実AWSアクセス0、IaC適用0。Dockerは既存のS3コンテナを使い、イメージの再取得をしていない。
 
-描画例: [カラム](validation/p3-08-columns.png)、[詳細](validation/p3-08-details.png)、[実入力後の共有設定](validation/p3-08-settings.png)、[通信中の応答性](validation/p3-08-responsive.png)、[取消](validation/p3-08-cancelled.png)、[S3インデックスの競合](validation/p3-08-index-conflict.png)、[実Docker S3の再照合](validation/p3-08-docker.png)。
+描画例: [カラム](../validation/p3-08-columns.png)、[詳細](../validation/p3-08-details.png)、[実入力後の共有設定](../validation/p3-08-settings.png)、[通信中の応答性](../validation/p3-08-responsive.png)、[取消](../validation/p3-08-cancelled.png)、[S3インデックスの競合](../validation/p3-08-index-conflict.png)、[実Docker S3の再照合](../validation/p3-08-docker.png)。
 
 P3-03の旧版と異なり、現在の通常GUIは再照合・設定編集まで提供する。初回参照S3 API 0回の契約は維持する。このP3-08時点では後続だったP3-09/P3-10も、下記の受入を経て完了した。実AWSの最終試験（P3-11）は引き続き未実施。
 
@@ -123,11 +123,11 @@ P3-03の旧版と異なり、現在の通常GUIは再照合・設定編集まで
 | 末尾付近のページと選択 | 右の列を-6678pxまでスクロールして実クリックで278番目の `f278.txt` を選択。詳細URI/サイズを表示し、左列-144px・右列-6678pxの両方を保持 |
 | 通信と行cache | HTTP trapへの要求0、実AWS0。全snapshotで行cache32MiB以下 |
 
-[機械可読の結果](validation/gui-columns.json)。描画: [幅調整](validation/gui-columns-resize.png)、[独立した縦位置](validation/gui-columns-independent.png)、[末尾付近の選択](validation/gui-columns-late-page.png)、[10階層の右端](validation/gui-columns-deep.png)。再現コマンドは [GUIテスト手順](../tests/gui/README.md#カラム幅深い階層列ごとのスクロール) を参照。
+[機械可読の結果](../validation/gui-columns.json)。描画: [幅調整](../validation/gui-columns-resize.png)、[独立した縦位置](../validation/gui-columns-independent.png)、[末尾付近の選択](../validation/gui-columns-late-page.png)、[10階層の右端](../validation/gui-columns-deep.png)。再現コマンドは [GUIテスト手順](test-recipes/GUI.md#カラム幅深い階層列ごとのスクロール) を参照。
 
-最終ソースでGUIのRustテスト16件、`cargo fmt --all --check`、GUI全target/featureのClippy（`-D warnings -A linker_messages`）が成功した。既存の実GUI操作15ケースも再実行してすべて成功し、設定編集・再読込・再照合の部分失敗・取消/終了・S3インデックス競合の契約を維持した。[回帰検証結果](validation/gui-columns-regression.json)を参照。CLI・設定/DB形式・IaCの変更、実AWS操作はない。
+最終ソースでGUIのRustテスト16件、`cargo fmt --all --check`、GUI全target/featureのClippy（`-D warnings -A linker_messages`）が成功した。既存の実GUI操作15ケースも再実行してすべて成功し、設定編集・再読込・再照合の部分失敗・取消/終了・S3インデックス競合の契約を維持した。[回帰検証結果](../validation/gui-columns-regression.json)を参照。CLI・設定/DB形式・IaCの変更、実AWS操作はない。
 
-通常GUIを `target/bin/private-archive-gui` へ更新した。今回の検証用GUIは `target/gui-columns-fixtures/private-archive-gui`。旧P3-08通常GUIは `target/previous-p3-08/private-archive-gui` に退避し、[配備物とsourceのSHA256](validation/gui-columns-artifacts.json) を保存した。通常版の `--help` と不正引数/検証専用引数の拒否、引数検証でHOMEへファイルを作らないことも確認した。
+通常GUIを `target/bin/private-archive-gui` へ更新した。今回の検証用GUIは `target/gui-columns-fixtures/private-archive-gui`。旧P3-08通常GUIは `target/previous-p3-08/private-archive-gui` に退避し、[配備物とsourceのSHA256](../validation/gui-columns-artifacts.json) を保存した。通常版の `--help` と不正引数/検証専用引数の拒否、引数検証でHOMEへファイルを作らないことも確認した。
 
 この追加UI要求を受け入れた段階では全43件中40件完了だった。その後のP3-09/P3-10の成果を以下に記録する。
 
@@ -137,15 +137,15 @@ P3-03の旧版と異なり、現在の通常GUIは再照合・設定編集まで
 
 `python3 scripts/package_macos.py` で `target/apps/Private Archive.app` を生成した。native Cランチャー・相対配置の通常GUI・Info.plist/PkgInfoからなる標準bundle。GUI→外側bundleの順にad-hoc署名し、`codesign --verify --deep --strict` が成功した。既存bundleを黙って上書きせず、新しい出力先へ生成する。
 
-[wrapper試験](../tests/gui/wrapper.py)はsource/直接実行/native launcher×既定/外部profileの6ケース、空白・Unicode・shell記号を含むargvの完全保持、readonlyの親認証、PATHで同名関数へ再帰しないこと、終了コード保持を確認した。
+[wrapper試験](../../tests/gui/wrapper.py)はsource/直接実行/native launcher×既定/外部profileの6ケース、空白・Unicode・shell記号を含むargvの完全保持、readonlyの親認証、PATHで同名関数へ再帰しないこと、終了コード保持を確認した。
 
-[実.app試験](validation/p3-app.json)は2ケース成功。通常版を空白・日本語を含む別の場所へ移し、LaunchServicesの `open -n -W -a` から起動して既存設定・DBのbucketが描画されたことを実画像で確認した。fixtureを同じbundle構成から起動した場合もモデル/描画と保存設定の由来を照合。HTTP trap0回・credential_process0回・実AWS0回。生成/署名だけで実起動確認済みとはしていない。
+[実.app試験](../validation/p3-app.json)は2ケース成功。通常版を空白・日本語を含む別の場所へ移し、LaunchServicesの `open -n -W -a` から起動して既存設定・DBのbucketが描画されたことを実画像で確認した。fixtureを同じbundle構成から起動した場合もモデル/描画と保存設定の由来を照合。HTTP trap0回・credential_process0回・実AWS0回。生成/署名だけで実起動確認済みとはしていない。
 
-画像: [通常版.appの実画面](validation/p3-production-app.png)、[同じbundle経由のモデル照合](validation/p3-fixture-app.png)。本作業では自分のMac用のローカル署名を使い、新しいアカウント登録・配布サービスを要求しない。他端末への署名済み配布・notarizationは今回の受入に含めない。
+画像: [通常版.appの実画面](../validation/p3-production-app.png)、[同じbundle経由のモデル照合](../validation/p3-fixture-app.png)。本作業では自分のMac用のローカル署名を使い、新しいアカウント登録・配布サービスを要求しない。他端末への署名済み配布・notarizationは今回の受入に含めない。
 
 ## P3-10: 大件数・ARM64 GUI・CLI共用（完了）
 
-現在Macの実GUIで1列100万ファイルを扱い、3ケースすべて成功した。[実測結果](validation/p3-gui-scale.json)。1万件の予備確認も成功した。一時一覧へのINSERT文はページ内で一度準備して再利用する。256件/512KiBのページ、FILE-backedの一時結果、32MiBの行cacheという境界、DB形式・選択規則は維持している。
+現在Macの実GUIで1列100万ファイルを扱い、3ケースすべて成功した。[実測結果](../validation/p3-gui-scale.json)。1万件の予備確認も成功した。一時一覧へのINSERT文はページ内で一度準備して再利用する。256件/512KiBのページ、FILE-backedの一時結果、32MiBの行cacheという境界、DB形式・選択規則は維持している。
 
 | GUIケース | 件数 | 最大RSS | 最大行cache | ケース全体の時間 |
 | --- | ---: | ---: | ---: | ---: |
@@ -155,15 +155,15 @@ P3-03の旧版と異なり、現在の通常GUIは再照合・設定編集まで
 
 RSSは512MiB以下、行cacheは32MiB以下である。末尾へ実ホイール入力で移動し、999,977番目等の実際の行をクリックして詳細と位置保持を確認した。複数ソートの先頭256件は全100万件から有界heapで求めた期待順と一致する。通常閲覧のHTTP trapは0回。問い合わせ中のsnapshotからTop操作後のsnapshotまで1,005msで、最終的にトップ1列へ戻った。
 
-これはunoptimized開発ビルドの測定で、1万件予備確認はRSS約63MiB・約25秒、100万件の一連の操作は約5〜6分を要する。大きな一覧の完成時間と、UIが入力を受け付ける応答性を分けて記録する。計測はMacの標準application/I/O policy、前面化、caffeinateによるsleep抑止の下でtime -lを用いた。128MiB確保の子プロセスで直接/guard付きのRSSがそれぞれ142,569,472/142,610,432bytesになることも確認し、GUIの子プロセスの計測を省略していない。画像: [100万件末尾の選択](validation/p3-million-selected.png)、[複数ソート](validation/p3-million-sort.png)、[問い合わせ中の操作](validation/p3-million-responsive.png)。
+これはunoptimized開発ビルドの測定で、1万件予備確認はRSS約63MiB・約25秒、100万件の一連の操作は約5〜6分を要する。大きな一覧の完成時間と、UIが入力を受け付ける応答性を分けて記録する。計測はMacの標準application/I/O policy、前面化、caffeinateによるsleep抑止の下でtime -lを用いた。128MiB確保の子プロセスで直接/guard付きのRSSがそれぞれ142,569,472/142,610,432bytesになることも確認し、GUIの子プロセスの計測を省略していない。画像: [100万件末尾の選択](../validation/p3-million-selected.png)、[複数ソート](../validation/p3-million-sort.png)、[問い合わせ中の操作](../validation/p3-million-responsive.png)。
 
 ### Linux ARM64の実行
 
-Rust 1.99.1のamd64環境からARM64へクロスコンパイルし、ELF machine=183を検査した。Debian bookworm ARM64のXvfb/Winit/software環境で実行し、`Linux aarch64` と実画面を確認した。[ARM結果](validation/p3-gui-arm64.json)。runtimeはOSのX11/フォント用ライブラリを使い、製品の追加SQLite/TLS共有ライブラリはlddに含まれない。
+Rust 1.99.1のamd64環境からARM64へクロスコンパイルし、ELF machine=183を検査した。Debian bookworm ARM64のXvfb/Winit/software環境で実行し、`Linux aarch64` と実画面を確認した。[ARM結果](../validation/p3-gui-arm64.json)。runtimeはOSのX11/フォント用ライブラリを使い、製品の追加SQLite/TLS共有ライブラリはlddに含まれない。
 
 Mac CLIが作った通常形式DB・相対パスのTOMLをそのままARM GUIで使用し、階層・基本10項目・ソート・共有設定の保存を確認した。別indexのMac CLIで外部追加してもGUIは古いまま、選択フォルダの明示再照合で2件へ反映した。同じindexを使ったMac CLIの削除後もGUIの古い表示を保ち、明示再読込で最後のbucketが消えることを確認した。GUI保存後のlogging.level=debugをMac CLIでも参照した。
 
-接続先は既存SeaweedFSのloopbackだけ。Mac側8333→18333の転送とARMのcontainer network namespace共有でfixture namespaceを揃えた。ホストのAWS認証は渡さず、専用prefixの7bytes×2個だけを使用・削除し、実AWS操作は0回。画像: [ARMの選択詳細](validation/p3-arm-file.png)、[ARMの再照合](validation/p3-arm-reconciled.png)。ARMはエミュレーションによる基本機能の受入であり、ARM実機性能・ARMでの100万件RSS測定ではない。ARM Macは [公式資料に基づく互換性調査](PORTABILITY_VALIDATION.md#guiのarm-macos互換性調査2026-11-23) までで、製品のARM Macビルド/実機実行は未実施。
+接続先は既存SeaweedFSのloopbackだけ。Mac側8333→18333の転送とARMのcontainer network namespace共有でfixture namespaceを揃えた。ホストのAWS認証は渡さず、専用prefixの7bytes×2個だけを使用・削除し、実AWS操作は0回。画像: [ARMの選択詳細](../validation/p3-arm-file.png)、[ARMの再照合](../validation/p3-arm-reconciled.png)。ARMはエミュレーションによる基本機能の受入であり、ARM実機性能・ARMでの100万件RSS測定ではない。ARM Macは [公式資料に基づく互換性調査](PORTABILITY_VALIDATION.md#guiのarm-macos互換性調査2026-11-23) までで、製品のARM Macビルド/実機実行は未実施。
 
 ### 最終受入の区切り
 
@@ -173,9 +173,9 @@ P3-09/P3-10は完了。P3-11の適用不要の要件照合・導入/移行/復�
 
 一覧のINSERT準備をページ内で再利用する変更を含む最終ソースで、workspace全featureの142テスト（Dockerを含む、失敗/ignoredとも0）、全target/featureのClippy（`-D warnings -A linker_messages`）、fmtが成功した。AppleのAWS-LCリンク時の既知compact-unwind警告だけを許容し、Rustの警告全般は許容していない。Pythonの構文確認・wrapper受入・Terraform fmt/validateも成功した。Terraform plan/apply・実AWS要求は0回。
 
-[GUI操作15件](validation/p3-final-workflow.json)、[列幅/10階層/300ファイルの3件](validation/p3-final-columns.json)、[Docker S3との共用](validation/p3-final-docker.json)を再実行し、すべて成功。CLI/GUIを `target/bin`、通常版.appを `target/apps/Private Archive.app` へ配備した。配備した.appも移動後のLaunchServices起動とfixtureモデル照合の[2ケース](validation/p3-final-app.json)が成功し、HTTP/認証process呼出し0回を確認した。[最終通常版の画面](validation/p3-final-production-app.png)・[fixtureの画面](validation/p3-final-fixture-app.png)。
+[GUI操作15件](../validation/p3-final-workflow.json)、[列幅/10階層/300ファイルの3件](../validation/p3-final-columns.json)、[Docker S3との共用](../validation/p3-final-docker.json)を再実行し、すべて成功。CLI/GUIを `target/bin`、通常版.appを `target/apps/Private Archive.app` へ配備した。配備した.appも移動後のLaunchServices起動とfixtureモデル照合の[2ケース](../validation/p3-final-app.json)が成功し、HTTP/認証process呼出し0回を確認した。[最終通常版の画面](../validation/p3-final-production-app.png)・[fixtureの画面](../validation/p3-final-fixture-app.png)。
 
-旧CLI/GUI/.appは `target/previous-p3-09` に保持した。[最終配備物・sourceのSHA256](validation/p3-final-artifacts.json)と[整合確認結果](validation/p3-final-checks.json)を保存した。受入後にビルド専用のCargo生成物・終了済み試験の一時DB・不要なDocker image/build cacheを整理し、空き約22GiBを確認。配備物・検証記録・設定/DB・Terraform state・SeaweedFSデータ/稼働コンテナを保持した。[整理手順と実績](BUILD_CACHE.md)。全43件中42件完了で、残るP3-11は上記の実AWS受入待ち。
+旧CLI/GUI/.appは `target/previous-p3-09` に保持した。[最終配備物・sourceのSHA256](../validation/p3-final-artifacts.json)と[整合確認結果](../validation/p3-final-checks.json)を保存した。受入後にビルド専用のCargo生成物・終了済み試験の一時DB・不要なDocker image/build cacheを整理し、空き約22GiBを確認。配備物・検証記録・設定/DB・Terraform state・SeaweedFSデータ/稼働コンテナを保持した。[整理手順と実績](../BUILD_CACHE.md)。全43件中42件完了で、残るP3-11は上記の実AWS受入待ち。
 
 ## 認証の責務を起動ラッパーへ修正（2026-11-23）
 
@@ -183,13 +183,13 @@ P3-09/P3-10は完了。P3-11の適用不要の要件照合・導入/移行/復�
 
 CLI/GUIラッパーと.appのnativeランチャーは共通`private-archive-session.sh`を使い、AWS CLI v2の`configure export-credentials`で外部プロファイルから認証を解決する。必要なAssumeRoleもこの境界で行う。本体へは解決済みの認証情報・有効期限・リージョンを環境変数で渡し、`AWS_PROFILE`/`AWS_DEFAULT_PROFILE`は渡さない。SDKの標準認証チェーンを使うRust本体は変更していない。
 
-[境界検証](validation/auth-session-wrapper.json)ではCLI/GUIの直接実行・sourceとnative launcherの10通りのプロファイル/引数を確認し、親のreadonly環境・別CWD・PATH解決・終了コード・トークン末尾の`=`・有効期限を保持した。不完全/重複/未知キーや認証解決失敗では本体を起動せず、値に含まれるshellコードを実行しない。共通スクリプトのsourceでは認証も本体起動も行わないため、既存shell-scriptsの一括読込にも対応する。
+[境界検証](../validation/auth-session-wrapper.json)ではCLI/GUIの直接実行・sourceとnative launcherの10通りのプロファイル/引数を確認し、親のreadonly環境・別CWD・PATH解決・終了コード・トークン末尾の`=`・有効期限を保持した。不完全/重複/未知キーや認証解決失敗では本体を起動せず、値に含まれるshellコードを実行しない。共通スクリプトのsourceでは認証も本体起動も行わないため、既存shell-scriptsの一括読込にも対応する。
 
-[.app検証](validation/auth-session-app.json)は通常版を移動したLaunchServices起動とfixtureモデル確認の2件が成功。実際のインストール済みAWS CLI v2.18.3を使い、一時HOMEのcredential_processからダミーの一時認証情報を取得した。ラッパー側で各起動1回、合計2回の解決を確認し、本体の閲覧による追加呼出しは0回。HTTP trap/実AWS要求は0回。実AssumeRole・実AWS権限はIaC適用後の受入に残す。
+[.app検証](../validation/auth-session-app.json)は通常版を移動したLaunchServices起動とfixtureモデル確認の2件が成功。実際のインストール済みAWS CLI v2.18.3を使い、一時HOMEのcredential_processからダミーの一時認証情報を取得した。ラッパー側で各起動1回、合計2回の解決を確認し、本体の閲覧による追加呼出しは0回。HTTP trap/実AWS要求は0回。実AssumeRole・実AWS権限はIaC適用後の受入に残す。
 
-Bash/Python構文、native Cの`-Wall -Wextra -Werror`、.appのdeep/strict署名検証も成功した。更新した.appを`target/apps/Private Archive.app`、3本のshellスクリプトを既存shell-scriptsの`bash/commands`へ配置し、旧.app/外部ラッパーは`target/previous-auth-wrapper`へ保持した。[配備物のhash](validation/auth-session-artifacts.json)がこの起動経路の最新記録。従前のp3-final-artifacts.json等は変更前の受入時点の記録であり、Rust CLI/GUIのバイナリは同一のまま。Cargoの再ビルドは行っていない。
+Bash/Python構文、native Cの`-Wall -Wextra -Werror`、.appのdeep/strict署名検証も成功した。更新した.appを`target/apps/Private Archive.app`、3本のshellスクリプトを既存shell-scriptsの`bash/commands`へ配置し、旧.app/外部ラッパーは`target/previous-auth-wrapper`へ保持した。[配備物のhash](../validation/auth-session-artifacts.json)がこの起動経路の最新記録。従前のp3-final-artifacts.json等は変更前の受入時点の記録であり、Rust CLI/GUIのバイナリは同一のまま。Cargoの再ビルドは行っていない。
 
-ラッパーの認証解決では起動時にSTS等へ接続する場合がある。本体の通常閲覧がS3を照会しない契約とは区別する。渡した一時認証情報は本体内で更新せず、期限切れ後は次のCLI実行/GUI再起動時にラッパーが再解決する。使い方は[CLI/GUI共通の認証準備](CLI_SETUP.md#aws-の準備実awsへの適用は未実施)を参照。
+ラッパーの認証解決では起動時にSTS等へ接続する場合がある。本体の通常閲覧がS3を照会しない契約とは区別する。渡した一時認証情報は本体内で更新せず、期限切れ後は次のCLI実行/GUI再起動時にラッパーが再解決する。使い方は[CLI/GUI共通の認証準備](../CLI_SETUP.md#aws-の準備実awsへの適用は未実施)を参照。
 
 ## 起動処理の正本をプロジェクトへ集約（2026-11-23）
 
@@ -197,6 +197,6 @@ Bash/Python構文、native Cの`-Wall -Wextra -Werror`、.appのdeep/strict署�
 
 ログインシェル用の入口は、利用者の`SCRIPT_DIR`基準でこのプロジェクトの起動スクリプトへ委譲するだけにした。そこにあった認証実装のコピーは削除した。起動スクリプト・通常の使い方・プロジェクト側の試験は外部リポジトリや`SCRIPT_DIR`へ依存しない。旧ファイルは`target/previous-launcher-ownership`に保持。現在のログインシェルには旧関数定義が残る場合があるため、入口の再読込または新しいシェルで切り替える。
 
-[プロジェクト側の境界6ケース](validation/launcher-ownership-wrapper.json)でCLI/GUI/nativeのプロファイル・引数・認証環境、親のreadonly環境、失敗時に起動しないことを確認した。別CWD・PATH未登録でもプロジェクト相対の本体を発見し、旧source操作はシェルを置き換えず明示エラーになる。[ログインシェル側の委譲4ケース](validation/launcher-ownership-adapters.json)では、SCRIPT_DIR相対の入口、source/直接呼出し、引数・終了コード・親環境の保持をダミーの委譲先で確認した。
+[プロジェクト側の境界6ケース](../validation/launcher-ownership-wrapper.json)でCLI/GUI/nativeのプロファイル・引数・認証環境、親のreadonly環境、失敗時に起動しないことを確認した。別CWD・PATH未登録でもプロジェクト相対の本体を発見し、旧source操作はシェルを置き換えず明示エラーになる。[ログインシェル側の委譲4ケース](../validation/launcher-ownership-adapters.json)では、SCRIPT_DIR相対の入口、source/直接呼出し、引数・終了コード・親環境の保持をダミーの委譲先で確認した。
 
-[.appの2ケース](validation/launcher-ownership-app.json)は移動後の通常版LaunchServices起動とfixtureモデル照合が成功。実AWS CLIは一時HOMEの`private-archive`プロファイルとダミーcredential_processを使い、ラッパー側の認証解決2回・本体の追加解決0回、HTTP/実AWS要求0回。Bash/Python構文、native Cの厳格コンパイル、deep/strict署名も成功した。更新した.appを通常の配備先へ反映し、[最新の配備物hash](validation/launcher-ownership-artifacts.json)を保存した。Rust CLI/GUIバイナリは同一で、Cargoビルドは行っていない。
+[.appの2ケース](../validation/launcher-ownership-app.json)は移動後の通常版LaunchServices起動とfixtureモデル照合が成功。実AWS CLIは一時HOMEの`private-archive`プロファイルとダミーcredential_processを使い、ラッパー側の認証解決2回・本体の追加解決0回、HTTP/実AWS要求0回。Bash/Python構文、native Cの厳格コンパイル、deep/strict署名も成功した。更新した.appを通常の配備先へ反映し、[最新の配備物hash](../validation/launcher-ownership-artifacts.json)を保存した。Rust CLI/GUIバイナリは同一で、Cargoビルドは行っていない。

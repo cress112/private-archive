@@ -66,19 +66,24 @@ impl RemoteRestore for S3Restorer {
                 .build();
             let status = Arc::new(AtomicU16::new(0));
             mutate(
-                async {
-                    self.store
-                        .client
-                        .restore_object()
-                        .bucket(&id.authority)
-                        .key(&id.key)
-                        .restore_request(request)
-                        .customize()
-                        .interceptor(Status(status.clone()))
-                        .send()
-                        .await
-                        .map_err(|e| sdk_error("s3-restore", location, e, true))
-                },
+                self.store.authenticated(cancel, |config| {
+                    let request = request.clone();
+                    let status = status.clone();
+                    async move {
+                        self.store
+                            .client
+                            .restore_object()
+                            .bucket(&id.authority)
+                            .key(&id.key)
+                            .restore_request(request)
+                            .customize()
+                            .interceptor(Status(status))
+                            .config_override(config)
+                            .send()
+                            .await
+                            .map_err(|e| sdk_error("s3-restore", location, e, true))
+                    }
+                }),
                 cancel,
                 location,
             )

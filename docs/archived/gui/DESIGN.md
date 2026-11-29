@@ -1,7 +1,7 @@
 # 一覧専用GUI 設計メモ
 
 2026-11-22、P2-02/P3-02の具体方式を[Phase 2・3実装設計](../PHASE2_3_DESIGN.md)に確定した。以下はPhase 1からの段階的検討記録を含み、残論点の現行解決は同実装設計を優先する。
-全体設計: [../../../DESIGN.md](../DESIGN.md)。要件: [REQUIREMENTS.md](REQUIREMENTS.md)。要件と具体的な技術選定は確定済み。Phase 2完了後、P3-03〜P3-10の起動・階層/詳細/ソート・再読込・再照合・設定編集・取消・.app・大件数/ARM GUIを実装・検証した。進捗は [TASKS.md](../TASKS.md)、使い方は [GUI README](../../../crates/gui/README.md) を参照する。GUIはPhase 3で段階的に提供する。
+全体設計: [../../../DESIGN.md](../DESIGN.md)。要件: [REQUIREMENTS.md](REQUIREMENTS.md)。要件と具体的な技術選定は確定済み。Phase 2完了後、P3-03〜P3-10の起動・階層/詳細/ソート・再読込・再照合・設定編集・取消・.app・大件数/ARM GUIを実装・検証した。進捗は [TASKS.md](../TASKS.md)、使い方は [GUI README](../../GUI.md) を参照する。GUIはPhase 3で段階的に提供する。
 
 ## 確定した構成方針
 
@@ -68,11 +68,11 @@ Winit＋CPU描画はD-08で確定。クレート構成・モデル・採用版/f
 
 `browser`が列のquery sessionとURI/種別の選択、`cache`が全列共通32MiB以下のLRU、`settings`が保存済みraw値と有効値、`reconcile`が明示更新の組み立てを所有する。Slint custom Modelは必要な行を有界queueで要求し、UI threadでDBを待たない。再照合は別task/開始時設定とCancelContextを持ち、進捗通知は集約し、古い表示応答は世代で棄却する。
 
-Slint基本要素の共通操作部品を `ui/controls.slint` に置いた。フォーカス用要素がマウスを覆わないようにし、実ポインタとキー入力も受入で確認した。設定・表示にS3 clientを作らず、明示再照合だけがCLIと同じcore/infraへ接続する。[検証記録](../../PHASE3_VALIDATION.md)を参照。
+Slint基本要素の共通操作部品を `ui/controls.slint` に置いた。フォーカス用要素がマウスを覆わないようにし、実ポインタとキー入力も受入で確認した。設定・表示にS3 clientを作らず、明示再照合だけがCLIと同じcore/infraへ接続する。[検証記録](../PHASE3_VALIDATION.md)を参照。
 
 ## P3-09の配布接続（2026-11-23）
 
 - シェルwrapperは `scripts/private-archive-gui.sh`。既存CLI wrapperと同じ認証環境整理・profile優先順位で、argvをshell文字列評価せず転送する。
 - `scripts/macos/launcher.c` は `_NSGetExecutablePath` とrealpathから同じMacOSディレクトリのGUIをexecする。相対配置でbundle移動に追随し、環境整理/profile選択はlauncherへ限定する。
 - `scripts/package_macos.py` は既存native GUIを一時bundleへcopyし、SDK clangでlauncherを生成、Info.plist/PkgInfoを作成してGUI→bundleの順にad-hoc署名する。新規出力先へ公開し、既存bundleを無断で置換しない。
-- 通常版をLaunchServicesから起動した実画像、fixture版の同じbundle経由のモデルを確認し、生成/署名と実起動を区別した。[検証記録](../../PHASE3_VALIDATION.md)を参照。
+- 通常版をLaunchServicesから起動した実画像、fixture版の同じbundle経由のモデルを確認し、生成/署名と実起動を区別した。[検証記録](../PHASE3_VALIDATION.md)を参照。

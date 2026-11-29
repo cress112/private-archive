@@ -16,7 +16,7 @@ import uuid
 from workflow import faults, idle, select, shot, wait_state
 from startup import save_png
 
-S3 = "private-archive-s3-tests-s3-1"
+S3 = os.environ.get("ARCHIVE_GUI_S3_CONTAINER", "private-archive-s3-tests-s3-1")
 ENDPOINT = "http://127.0.0.1:8333"
 
 
@@ -53,7 +53,8 @@ def main():
     parser.add_argument("--report", type=pathlib.Path, required=True)
     parser.add_argument("--screenshots", type=pathlib.Path, required=True)
     args = parser.parse_args(); args.screenshots.mkdir(parents=True, exist_ok=True)
-    header = args.binary.read_bytes()[:20]
+    with args.binary.open("rb") as binary:
+        header = binary.read(20)
     assert header[:5] == b"\x7fELF\x02" and int.from_bytes(header[18:20], "little") == 183
     prefix = "gui-p3-arm-" + uuid.uuid4().hex + "/"
     uri = "s3://private-archive-test/" + prefix
@@ -79,11 +80,13 @@ def main():
             ready = work / "external-ready"; deleted = work / "delete-ready"
             actions = [{"action":"budget","ms":300000}, idle(), select(0,"s3://private-archive-test","root"), idle(),
                        select(1,uri), idle(), select(2,uri+"folder/"), idle(), select(3,uri+"folder/a.txt","object"), idle(), shot("file"),
-                       {"action":"settings"},{"action":"edit_setting","index":4,"value":"debug"},{"action":"save_settings"},idle(),shot("saved"),
+                       {"action":"settings"},{"action":"edit_setting","key":"logging.level","value":"debug"},{"action":"save_settings"},idle(),shot("saved"),
                        {"action":"sort","terms":[1]},idle(),shot("sorted"),shot("before-external"),
                        {"action":"wait_file","path":"/work/external-ready"},shot("stale"),select(2,uri+"folder/"),idle(),
-                       {"action":"reconcile"},idle(),shot("reconciled"),shot("before-delete"),
-                       {"action":"wait_file","path":"/work/delete-ready"},shot("before-reload"),{"action":"reload"},idle(),shot("after-delete")]
+                       {"action":"reconcile"},idle(),shot("reconciled"),{"action":"reload"},idle(),shot("before-delete"),
+                       {"action":"wait_file","path":"/work/delete-ready"},shot("before-reload"),{"action":"reload"},idle(),shot("after-delete"),
+                       {"action":"upload_choose","mode":0},{"action":"upload_choose","mode":1},
+                       {"action":"wait_picker_done"},shot("chooser-availability"),{"action":"form_close"}]
             (work / "actions.json").write_text(json.dumps(actions))
             command = ["docker","exec","-e","HOME=/work/home",name,"xvfb-run","-a","-s","-screen 0 1280x900x24",
                        "/work/private-archive-gui","--config","/work/config","--index-location","/work/index.db",
@@ -99,15 +102,16 @@ def main():
                 if proc.poll() is None: proc.kill();proc.wait()
             assert proc.returncode==0 and not out,(proc.returncode,err.decode())
             states=json.loads((work/"arm.states.json").read_text());by={s["name"]:s for s in states}
-            assert len(by["file"]["details"])==10 and by["file"]["details"][2]["value"]=="7"
+            assert len(by["file"]["details"])==10 and by["file"]["details"][2]["value"]=="7 B (7 bytes)"
             assert by["stale"]["columns"][3]["count"]==1
-            assert by["reconciled"]["columns"][3]["count"]==2 and not by["reconciled"]["error"]
+            assert by["reconciled"]["columns"][3]["count"]==1 and not by["reconciled"]["error"]
             assert by["before-reload"]["columns"][3]["count"]==2
             assert len(by["after-delete"]["columns"])==1 and by["after-delete"]["columns"][0]["count"]==0
+            assert "OS の選択画面を開けません" in by["chooser-availability"]["form"]["error"]
             assert b'"debug"' in cli(work,["cfg","get","logging.level"]).stdout
             assert all(s["window_visible"] and s["row_cache_bytes"]<=32*1024*1024 and not s["error"] for s in states)
             for ppm in work.glob("arm*.ppm"): save_png(ppm,args.screenshots/(ppm.stem+".png"))
-            result={"passed":True,"uname":uname,"elf_machine":183,"ldd":ldd,"states":states,"same_config_and_db":True,"test_prefix":prefix,"test_prefix_cleaned":True,"real_aws_requests":0}
+            result={"passed":True,"uname":uname,"elf_machine":183,"ldd":ldd,"states":states,"same_config_and_db":True,"picker_without_desktop_portal":"native chooser error","test_prefix":prefix,"test_prefix_cleaned":True,"real_aws_requests":0}
             args.report.parent.mkdir(parents=True,exist_ok=True);args.report.write_text(json.dumps(result,ensure_ascii=False,indent=2)+"\n")
             print(json.dumps({"passed":True,"uname":uname,"test_prefix_cleaned":True,"real_aws_requests":0}))
         finally:

@@ -21,6 +21,7 @@ impl WarningSink for Warnings {
 struct Request {
     method: String,
     target: String,
+    security_token: Option<String>,
     class: Option<String>,
     checksum: Option<String>,
     copy_source: Option<String>,
@@ -86,6 +87,11 @@ impl Mock {
                 let request = Request {
                     method: words.next().unwrap().into(),
                     target: words.next().unwrap().into(),
+                    security_token: headers.lines().find_map(|line| {
+                        line.split_once(':')
+                            .filter(|(key, _)| key.eq_ignore_ascii_case("x-amz-security-token"))
+                            .map(|(_, value)| value.trim().to_owned())
+                    }),
                     class: headers.lines().find_map(|line| {
                         line.split_once(':')
                             .filter(|(k, _)| k.eq_ignore_ascii_case("x-amz-storage-class"))
@@ -169,6 +175,121 @@ impl Mock {
             .into_inner()
             .unwrap()
     }
+}
+
+#[derive(Debug, Default)]
+struct RotatingCredentials(std::sync::atomic::AtomicUsize);
+
+impl aws_sdk_s3::config::ProvideCredentials for RotatingCredentials {
+    fn provide_credentials<'a>(
+        &'a self,
+    ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        let generation = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        aws_credential_types::provider::future::ProvideCredentials::ready(Ok(
+            aws_sdk_s3::config::Credentials::new(
+                "dummy-key",
+                "dummy-secret",
+                Some(format!("dummy-token-{generation}")),
+                None,
+                "fixture-rotation",
+            ),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn expired_upload_part_is_refreshed_and_replayed_in_the_same_upload() {
+    let backend = Mock::start(|_, request| {
+        match request.method.as_str() {
+            "POST" if request.target.contains("uploads") => Response::new(
+                200, "<InitiateMultipartUploadResult><UploadId>same-upload</UploadId></InitiateMultipartUploadResult>",
+            ),
+            "PUT" if request.security_token.as_deref() == Some("dummy-token-1") => {
+                Response::new(400, "<Error><Code>ExpiredToken</Code><Message>fixture</Message></Error>")
+            }
+            "PUT" => {
+                assert_eq!(request.security_token.as_deref(), Some("dummy-token-2"));
+                Response::new(200, "").header("ETag", "\"part\"")
+            }
+            "POST" => Response::new(200, "<CompleteMultipartUploadResult><ETag>\"object\"</ETag></CompleteMultipartUploadResult>"),
+            method => panic!("unexpected {method} request"),
+        }
+    }).await;
+    let mut store = S3Store::for_test(&backend.endpoint).unwrap();
+    let provider = Arc::new(RotatingCredentials::default());
+    store.credentials = Arc::new(S3Credentials::new(SharedCredentialsProvider::new(
+        provider.clone() as Arc<dyn aws_sdk_s3::config::ProvideCredentials>,
+    )));
+    let destination = store.object("bucket", "target").unwrap();
+    let size = 17 * 1024 * 1024;
+    let meta = ObjectMetadata::file(Location::Local("/test/source".into()), size);
+    let cancel = CancelContext::new();
+    let mut session = store
+        .saver(DataClass::Standard)
+        .begin(&destination, &meta, &cancel)
+        .await
+        .unwrap();
+    let mut body: BodyReader = Box::pin(std::io::Cursor::new(vec![17; size as usize]));
+    let result = stream_to_session(&mut body, session.as_mut(), &Warnings::default(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(result.bytes, size);
+
+    let requests = backend.finish().await;
+    assert_eq!(provider.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count(),
+        2
+    );
+    let rejected: Vec<_> = requests
+        .iter()
+        .filter(|request| {
+            request.method == "PUT" && request.security_token.as_deref() == Some("dummy-token-1")
+        })
+        .collect();
+    assert!(!rejected.is_empty());
+    for first in rejected {
+        assert!(requests.iter().any(|second| {
+            second.method == "PUT"
+                && second.security_token.as_deref() == Some("dummy-token-2")
+                && second.target == first.target
+                && second.checksum == first.checksum
+        }));
+    }
+}
+
+#[tokio::test]
+async fn expired_fixed_credentials_do_not_resend_a_request() {
+    let backend = Mock::start(|_, _| {
+        Response::new(
+            400,
+            "<Error><Code>ExpiredToken</Code><Message>fixture</Message></Error>",
+        )
+    })
+    .await;
+    let store = S3Store::for_test(&backend.endpoint).unwrap();
+    let source = store.object("bucket", "source").unwrap();
+    let error = store
+        .loader()
+        .open(&source, &CancelContext::new())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code.as_deref(), Some("ExpiredToken"));
+    assert!(
+        error
+            .context
+            .causes
+            .iter()
+            .any(|cause| cause.contains("renewable credential source"))
+    );
+    assert_eq!(backend.finish().await.len(), 1);
 }
 
 #[tokio::test]
@@ -957,7 +1078,7 @@ async fn docker_copy_engine_three_routes_with_disk_manifest_and_real_index() {
     std::fs::write(output.join("a"), b"previous data").unwrap();
     let operation=async {
         let requests=[(Location::Local(input),source.clone(),false),(store.object("private-archive-test",&format!("{prefix}/src")).unwrap(),store.object("private-archive-test",&format!("{prefix}/dest")).unwrap(),true),(store.object("private-archive-test",&format!("{prefix}/dest")).unwrap(),Location::Local(output.clone()),true)];
-        for(source,destination,recursive)in requests{let request=CopyRequest{protected:None,source:Selection::new(source,recursive,None,temp.path()).unwrap(),destination,cwd:temp.path().into(),ignore:vec![]};let mut plan=crate::DiskPlan::new().await?;let summary=engine.copy(&request,&mut plan,&observer,&cancel).await?;assert_eq!(summary.files,1);assert_eq!(summary.bytes,data.len()as u64);}
+        for(source,destination,recursive)in requests{let request=CopyRequest{protected:None,source:Selection::new(source,recursive,None,temp.path()).unwrap(),destination,cwd:temp.path().into(),ignore:vec![],retry_count:0};let mut plan=crate::DiskPlan::new().await?;let summary=engine.copy(&request,&mut plan,&observer,&cancel).await?;assert_eq!(summary.files,1);assert_eq!(summary.bytes,data.len()as u64);}
         assert_eq!(Sha256::digest(std::fs::read(output.join("a")).unwrap()),Sha256::digest(&data));
         for remote in [&source,&destination]{let Location::Remote(id)=remote else{panic!()};let meta=index.get(id).await?.unwrap();assert_eq!(meta.size,Some(data.len()as u64));assert!(meta.queried_at.is_some());}
         assert_eq!(observer.copies.lock().unwrap().len(),3);

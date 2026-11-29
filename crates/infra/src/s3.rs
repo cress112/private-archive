@@ -1,4 +1,6 @@
+mod activity;
 mod copy;
+mod credentials;
 mod index_file;
 mod remove;
 mod restore;
@@ -10,29 +12,38 @@ mod progress;
 #[cfg(all(test, feature = "test-fixtures"))]
 mod tests;
 mod upload;
-use archive_domain::{DataClass, ErrorKind, Location, ObjectId, OperationError, OperationState};
+use archive_domain::{
+    DataClass, ErrorKind, Location, ObjectId, OperationError, OperationState, RemoteScheme,
+};
 use archive_sync::CancelContext;
+#[cfg(feature = "test-fixtures")]
+use aws_sdk_s3::config::SharedCredentialsProvider;
 use aws_sdk_s3::{
     Client,
     config::{
-        BehaviorVersion, RequestChecksumCalculation, ResponseChecksumValidation,
-        retry::RetryConfig, timeout::TimeoutConfig,
+        BehaviorVersion, Builder, IdentityCache, RequestChecksumCalculation,
+        ResponseChecksumValidation, retry::RetryConfig, timeout::TimeoutConfig,
     },
 };
 pub use copy::{CopyPlan, S3RemoteCopy};
+use credentials::S3Credentials;
 pub use loader::S3Loader;
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub use upload::{S3Saver, UploadPlan};
 
 pub(super) const API_TIMEOUT: Duration = Duration::from_secs(900);
 pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const TRANSFER_REQUEST_LIMIT: usize = 4;
 
 /// SDK clients never cross this adapter boundary. Construct only for an explicit
 /// remote operation; local browsing must not construct/resolve cloud credentials.
 #[derive(Clone)]
 pub struct S3Store {
     client: Client,
+    credentials: Arc<S3Credentials>,
     namespace: String,
+    transfer_slots: Arc<Semaphore>,
 }
 
 fn timeouts() -> TimeoutConfig {
@@ -107,10 +118,18 @@ impl S3Store {
     }
     pub async fn from_env(cancel: &CancelContext) -> Result<Self, OperationError> {
         let shared = standard_sdk_config(cancel).await?;
-        let mut builder = aws_sdk_s3::config::Builder::from(&shared);
+        let provider = shared.credentials_provider().ok_or_else(|| {
+            OperationError::new(
+                ErrorKind::Input,
+                "s3-config",
+                "no AWS credential provider configured",
+            )
+        })?;
+        let mut builder = Builder::from(&shared);
         builder.set_endpoint_url(None);
         let client = Client::from_conf(
-            builder
+            activity::attach(builder, cancel.remote_activity())
+                .identity_cache(IdentityCache::no_cache())
                 .retry_config(RetryConfig::standard().with_max_attempts(1))
                 .timeout_config(timeouts())
                 .stalled_stream_protection(
@@ -122,8 +141,61 @@ impl S3Store {
         );
         Ok(Self {
             client,
+            credentials: Arc::new(S3Credentials::new(provider)),
             namespace: "aws".into(),
+            transfer_slots: Arc::new(Semaphore::new(TRANSFER_REQUEST_LIMIT)),
         })
+    }
+
+    /// Recover only from an explicit S3 rejection. Callers rebuild the same
+    /// request and body and keep the existing timeout and cancellation budget.
+    async fn authenticated<T, F>(
+        &self,
+        cancel: &CancelContext,
+        request: impl Fn(Builder) -> F,
+    ) -> Result<T, OperationError>
+    where
+        F: Future<Output = Result<T, OperationError>>,
+    {
+        let credentials = self.credentials.load(cancel, None).await?;
+        cancel.check("s3-credentials")?;
+        let mut error =
+            match request(Builder::new().credentials_provider((*credentials).clone())).await {
+                Ok(result) => return Ok(result),
+                Err(error)
+                    if error.code.as_deref() == Some("ExpiredToken")
+                        && error.outcome == OperationState::Failed =>
+                {
+                    error
+                }
+                Err(error) => return Err(error),
+            };
+        let renewed = match self.credentials.load(cancel, Some(&credentials)).await {
+            Ok(renewed) => renewed,
+            Err(refresh_error) => {
+                error.context.causes.push(refresh_error.to_string());
+                return Err(error);
+            }
+        };
+        cancel.check("s3-credentials")?;
+        request(Builder::new().credentials_provider((*renewed).clone())).await
+    }
+
+    async fn transfer_slot(
+        &self,
+        cancel: &CancelContext,
+    ) -> Result<OwnedSemaphorePermit, OperationError> {
+        cancel.check("s3-transfer")?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancel.check("s3-transfer")?;
+                unreachable!("a stop signal must have a cause")
+            }
+            permit = self.transfer_slots.clone().acquire_owned() => {
+                Ok(permit.expect("the transfer semaphore is never closed"))
+            }
+        }
     }
 
     pub fn loader(&self) -> S3Loader {
@@ -150,7 +222,7 @@ impl S3Store {
     pub fn copier(&self, class: DataClass) -> S3RemoteCopy {
         S3RemoteCopy {
             store: self.clone(),
-            class,
+            mode: copy::CopyMode::Copy(class),
         }
     }
     pub fn object(&self, bucket: &str, key: &str) -> Result<Location, OperationError> {
@@ -190,31 +262,48 @@ impl S3Store {
 
     #[cfg(feature = "test-fixtures")]
     pub fn for_test(endpoint: &str) -> Result<Self, OperationError> {
+        Self::fixture(endpoint, None)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn for_test_operation(
+        endpoint: &str,
+        cancel: &CancelContext,
+    ) -> Result<Self, OperationError> {
+        Self::fixture(endpoint, Some(cancel))
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    fn fixture(endpoint: &str, cancel: Option<&CancelContext>) -> Result<Self, OperationError> {
         let namespace = Self::fixture_namespace(endpoint)?;
-        let config =
-            aws_sdk_s3::Config::builder()
-                .behavior_version(BehaviorVersion::latest())
-                .region(aws_sdk_s3::config::Region::new("us-east-1"))
-                .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                    "private-archive-test",
-                    "private-archive-test-secret",
-                    None,
-                    None,
-                    "fixture",
-                ))
-                .endpoint_url(endpoint)
-                .force_path_style(true)
-                .retry_config(RetryConfig::standard().with_max_attempts(1))
-                .timeout_config(timeouts())
-                .stalled_stream_protection(
-                    aws_sdk_s3::config::StalledStreamProtectionConfig::disabled(),
-                )
-                .request_checksum_calculation(RequestChecksumCalculation::WhenSupported)
-                .response_checksum_validation(ResponseChecksumValidation::WhenSupported)
-                .build();
+        let provider = SharedCredentialsProvider::new(aws_sdk_s3::config::Credentials::new(
+            "private-archive-test",
+            "private-archive-test-secret",
+            None,
+            None,
+            "fixture",
+        ));
+        let config = activity::attach(
+            Builder::new(),
+            cancel.and_then(CancelContext::remote_activity),
+        )
+        .behavior_version(BehaviorVersion::latest())
+        .region(aws_sdk_s3::config::Region::new("us-east-1"))
+        .credentials_provider(provider.clone())
+        .identity_cache(IdentityCache::no_cache())
+        .endpoint_url(endpoint)
+        .force_path_style(true)
+        .retry_config(RetryConfig::standard().with_max_attempts(1))
+        .timeout_config(timeouts())
+        .stalled_stream_protection(aws_sdk_s3::config::StalledStreamProtectionConfig::disabled())
+        .request_checksum_calculation(RequestChecksumCalculation::WhenSupported)
+        .response_checksum_validation(ResponseChecksumValidation::WhenSupported)
+        .build();
         Ok(Self {
             client: Client::from_conf(config),
+            credentials: Arc::new(S3Credentials::new(provider)),
             namespace,
+            transfer_slots: Arc::new(Semaphore::new(TRANSFER_REQUEST_LIMIT)),
         })
     }
 
@@ -222,7 +311,7 @@ impl S3Store {
         match location {
             Location::Remote(id)
                 if id.namespace == self.namespace
-                    && id.scheme == "s3"
+                    && id.scheme == RemoteScheme::S3
                     && (!object || !id.key.is_empty()) =>
             {
                 Ok(id)
@@ -245,7 +334,7 @@ pub(super) async fn read_request<T>(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => { cancel.check("s3-read")?; unreachable!() },
-        result = tokio::time::timeout(API_TIMEOUT, future) => result.unwrap_or_else(|_| Err(OperationError::new(ErrorKind::Unavailable, "s3-read", "API operation timed out"))),
+        result = tokio::time::timeout(API_TIMEOUT, future) => result.unwrap_or_else(|_| Err(OperationError::new(ErrorKind::Unavailable, "s3-read", "API operation timed out").retryable())),
     }
 }
 
@@ -283,6 +372,22 @@ where
             },
         },
     );
+    result.context.retryable = kind == ErrorKind::Unavailable
+        && (matches!(status, Some(408 | 429 | 500 | 502 | 503 | 504))
+            || matches!(
+                code.as_deref(),
+                Some(
+                    "RequestTimeout"
+                        | "RequestTimeoutException"
+                        | "SlowDown"
+                        | "Throttling"
+                        | "ThrottlingException"
+                        | "InternalError"
+                        | "ServiceUnavailable"
+                )
+            )
+            || matches!(&error, SdkError::TimeoutError(_))
+            || matches!(&error, SdkError::DispatchFailure(failure) if !failure.is_user()));
     if mutation {
         result.context.destination_uri = Some(location.display());
     } else {

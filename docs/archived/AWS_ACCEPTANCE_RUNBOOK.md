@@ -1,6 +1,6 @@
 # 適用後の最終AWS受入手順
 
-2026-11-23の最新指示により実AWSのアプリ動作受入を開始した。AWS構成の参照・plan/apply・権限追加は禁止。以下の準備時点の記録に対し、実施中の結果・数量枠・復元待ちは [実AWS検証記録](AWS_VALIDATION.md) と [台帳](validation/aws-live.json) を優先する。
+2026-11-23の最新指示により実AWSのアプリ動作受入を開始した。AWS構成の参照・plan/apply・権限追加は禁止。以下の準備時点の記録に対し、実施中の結果・数量枠・復元待ちは [実AWS検証記録](AWS_VALIDATION.md) と [台帳](../validation/aws-live.json) を優先する。
 2026-11-23、実施準備のみ。利用者の指示により、この手順のAWS操作・Terraform plan/applyは未実施。[確定計画](FINAL_AWS_VALIDATION_PLAN.md)が数量・費用・保持・後始末の正本。実施日に公式料金を再確認し、追加費用1 USD以内の見積りと数量台帳を確定してから開始する。
 
 ## 適用と認証
@@ -19,7 +19,7 @@ terraform -chdir=terraform/environments/main output
 
 planは `cress-archived-data`、`private-archive-role`、`private-archive-source` とその最小権限/暗号化/公開遮断/Lifecycleだけであること。bucket名を使用できなければ停止して相談する。新規bucketのversioning未設定、SSE-S3、公開遮断、開始1日後からの未完了multipart中断、object削除/移行Lifecycleがないことを管理用認証で確認する。Lifecycleによる実時間1日ちょうどの削除を試験完了条件にしない。
 
-アプリ本体はSDKの標準認証チェーンを使う。起動ラッパーがAWS CLI v2で外部role profileを解決し、AssumeRole済み認証情報を環境変数で本体へ渡す。sourceユーザのkeyは操作者がAWSコンソールで発行し、[既存のprofile手順](CLI_SETUP.md#aws-の準備実awsへの適用は未実施)に従ってローカル共有認証へ登録する。Terraformでkeyを発行しない。roleは専用sourceだけを信頼し、sourceはそのroleへのAssumeRoleだけ、roleは対象bucketのListBucketとobject操作だけであることを確認する。profile名・公開ARNは記録できるが秘密値は保存しない。
+アプリ本体はSDKの標準認証チェーンを使う。起動ラッパーがAWS CLI v2で外部role profileを解決し、AssumeRole済み認証情報を環境変数で本体へ渡す。sourceユーザのkeyは操作者がAWSコンソールで発行し、[既存のprofile手順](../CLI_SETUP.md#aws-の準備実awsへの適用は未実施)に従ってローカル共有認証へ登録する。Terraformでkeyを発行しない。roleは専用sourceだけを信頼し、sourceはそのroleへのAssumeRoleだけ、roleは対象bucketのListBucketとobject操作だけであることを確認する。profile名・公開ARNは記録できるが秘密値は保存しない。
 
 ## 数量台帳とローカル準備
 

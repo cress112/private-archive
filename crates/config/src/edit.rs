@@ -12,15 +12,17 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value};
 pub enum ConfigKey {
     IndexLocation,
     DataClass,
+    CopyRetryCount,
     RestoreTier,
     Ignore,
     LogLevel,
 }
 
 impl ConfigKey {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::IndexLocation,
         Self::DataClass,
+        Self::CopyRetryCount,
         Self::RestoreTier,
         Self::Ignore,
         Self::LogLevel,
@@ -29,6 +31,7 @@ impl ConfigKey {
         match self {
             Self::IndexLocation => "index.location",
             Self::DataClass => "copy.data-class",
+            Self::CopyRetryCount => "copy.retry-count",
             Self::RestoreTier => "restore.tier",
             Self::Ignore => "ignore",
             Self::LogLevel => "logging.level",
@@ -44,7 +47,7 @@ impl ConfigKey {
 impl FromStr for ConfigKey {
     type Err = ConfigError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::ALL.into_iter().find(|k| k.as_str() == value).ok_or_else(|| ConfigError::Invalid(format!("unknown setting {value:?}; expected index.location, copy.data-class, restore.tier, ignore or logging.level")))
+        Self::ALL.into_iter().find(|k| k.as_str() == value).ok_or_else(|| ConfigError::Invalid(format!("unknown setting {value:?}; expected index.location, copy.data-class, copy.retry-count, restore.tier, ignore or logging.level")))
     }
 }
 
@@ -53,6 +56,7 @@ impl FromStr for ConfigKey {
 pub enum ConfigValue {
     IndexLocation(String),
     DataClass(DataClass),
+    CopyRetryCount(u32),
     RestoreTier(RestoreTier),
     Ignore(Vec<String>),
     LogLevel(LogLevel),
@@ -64,6 +68,7 @@ impl ConfigValue {
             Self::IndexLocation(v) => v.clone(),
             Self::DataClass(DataClass::Standard) => "standard".into(),
             Self::DataClass(DataClass::Archived) => "archived".into(),
+            Self::CopyRetryCount(v) => v.to_string(),
             Self::RestoreTier(RestoreTier::Bulk) => "Bulk".into(),
             Self::RestoreTier(RestoreTier::Standard) => "Standard".into(),
             Self::LogLevel(v) => v.to_string(),
@@ -78,6 +83,9 @@ impl ConfigValue {
         Ok(match key {
             ConfigKey::IndexLocation => Self::IndexLocation(value.into()),
             ConfigKey::DataClass => Self::DataClass(value.parse().map_err(ConfigError::Invalid)?),
+            ConfigKey::CopyRetryCount => Self::CopyRetryCount(value.parse().map_err(|_| {
+                ConfigError::Invalid("copy.retry-count must be a non-negative integer (u32)".into())
+            })?),
             ConfigKey::RestoreTier => {
                 Self::RestoreTier(value.parse().map_err(ConfigError::Invalid)?)
             }
@@ -89,6 +97,7 @@ impl ConfigValue {
         match self {
             Self::IndexLocation(_) => ConfigKey::IndexLocation,
             Self::DataClass(_) => ConfigKey::DataClass,
+            Self::CopyRetryCount(_) => ConfigKey::CopyRetryCount,
             Self::RestoreTier(_) => ConfigKey::RestoreTier,
             Self::Ignore(_) => ConfigKey::Ignore,
             Self::LogLevel(_) => ConfigKey::LogLevel,
@@ -99,6 +108,7 @@ impl ConfigValue {
             Self::IndexLocation(v) => Value::from(v.as_str()),
             Self::DataClass(DataClass::Standard) => Value::from("standard"),
             Self::DataClass(DataClass::Archived) => Value::from("archived"),
+            Self::CopyRetryCount(v) => Value::from(i64::from(*v)),
             Self::RestoreTier(RestoreTier::Bulk) => Value::from("Bulk"),
             Self::RestoreTier(RestoreTier::Standard) => Value::from("Standard"),
             Self::LogLevel(v) => Value::from(v.as_str()),
@@ -148,6 +158,9 @@ pub fn read_document(
     }
     if let Some(v) = doc.copy.data_class {
         values.push(ConfigValue::parse(ConfigKey::DataClass, &v)?);
+    }
+    if let Some(v) = doc.copy.retry_count {
+        values.push(ConfigValue::CopyRetryCount(v));
     }
     if let Some(v) = doc.restore.tier {
         values.push(ConfigValue::parse(ConfigKey::RestoreTier, &v)?);
@@ -245,7 +258,7 @@ fn publish(
     Ok(())
 }
 
-const TEMPLATE: &str = "# Private Archive shared configuration. Uncomment values to override defaults.\n# ignore = []\n\n[index]\n# location = \"~/.private-archive/index.db\"\n\n[copy]\n# data-class = \"standard\"\n\n[restore]\n# tier = \"Bulk\"\n\n[logging]\n# level = \"info\"\n";
+const TEMPLATE: &str = "# Private Archive shared configuration. Uncomment values to override defaults.\n# ignore = []\n\n[index]\n# location = \"~/.private-archive/index.db\"\n\n[copy]\n# data-class = \"standard\"\n# retry-count = 0\n\n[restore]\n# tier = \"Bulk\"\n\n[logging]\n# level = \"info\"\n";
 
 /// Explicit creation only; never truncates an existing file, including symlinks.
 pub fn init(paths: &Paths, config: Option<&Path>) -> Result<PathBuf, ConfigError> {
@@ -384,6 +397,10 @@ impl Settings {
             ConfigKey::DataClass => (
                 ConfigValue::DataClass(self.data_class.value),
                 self.data_class.origin,
+            ),
+            ConfigKey::CopyRetryCount => (
+                ConfigValue::CopyRetryCount(self.copy_retry_count.value),
+                self.copy_retry_count.origin,
             ),
             ConfigKey::RestoreTier => (
                 ConfigValue::RestoreTier(self.restore_tier.value),

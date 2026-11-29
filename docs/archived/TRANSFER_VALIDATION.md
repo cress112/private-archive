@@ -2,7 +2,7 @@
 
 全体: [要件](REQUIREMENTS.md)・[設計](DESIGN.md)・[タスク](TASKS.md)。P0-04で確定した設計と受入計画。2026-11-15のユーザ指示により、検証はDockerのS3互換サーバーを使い、100GB実転送・実AWS費用・100GB用ディスクを完了条件から外した。100GBを扱う製品の設計目標は維持し、縮小実測と本文なし制御経路検証を分ける。
 
-2026-11-16、Phase 1の実装と本計画の受入を完了した。実CLIの256MiB/1GiB/4GiB全12操作、内容・属性・パート・後始末が成功し、最大CLI RSSは118.81MiB。100GB/100GiBのplanner/scheduler・停止・buffer上限も本文生成なしで確認した。[最終結果と生データ](../PHASE1_VALIDATION.md)を参照。実AWSへの適用・100GB実転送は未実施。
+2026-11-16、Phase 1の実装と本計画の受入を完了した。実CLIの256MiB/1GiB/4GiB全12操作、内容・属性・パート・後始末が成功し、最大CLI RSSは118.81MiB。100GB/100GiBのplanner/scheduler・停止・buffer上限も本文生成なしで確認した。[最終結果と生データ](PHASE1_VALIDATION.md)を参照。実AWSへの適用・100GB実転送は未実施。
 
 SDKのHTTP/TLSはhyper・rustls・aws-lc-rsを使い、SQLiteもビルドへ同梱する。現在のx86_64 macOSで追加DB/TLS共有ライブラリなしをリンク先で確認済み。[SDK HTTP構成](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/http.html)
 
@@ -91,7 +91,7 @@ P1-12でus-east-1のcress-archived-data、versioningなし、最小権限inline 
 
 ## Docker S3互換サーバーと障害注入
 
-SeaweedFS OSS 4.53の単一コンテナを採用する。Apache 2.0で公開され、COPY・multipart upload/copyを持つ。version/digest、loopback公開、固定ダミー認証、専用volumeで再現可能にする。[Docker環境・起動手順・probe結果](../../tests/s3/README.md)、[公式API対応表](https://github.com/seaweedfs/seaweedfs/wiki/Amazon-S3-API)
+SeaweedFS OSS 4.53の単一コンテナを採用する。Apache 2.0で公開され、COPY・multipart upload/copyを持つ。version/digest、loopback公開、固定ダミー認証、専用volumeで再現可能にする。[Docker環境・起動手順・probe結果](test-recipes/S3.md)、[公式API対応表](https://github.com/seaweedfs/seaweedfs/wiki/Amazon-S3-API)
 
 2026-11-15にDocker起動と、PUT/GET/HEAD/metadata/CRC32、CopyObject、LISTページング、16MiBのmultipart uploadとFULL_OBJECT CRC32、UploadPartCopy、Abort、BadDigest拒否、HEAD 404をboto3のprobeで確認した。probe本文・今回のuploadは後始末済み。これは環境の互換性確認であり、製品CLI・Rust SDK adapterの検証とは区別する。
 

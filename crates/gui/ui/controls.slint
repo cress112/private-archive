@@ -15,6 +15,39 @@ export component Button inherits Rectangle {
         key-pressed(event) => { if event.text == " " || event.text == Key.Return { root.clicked(); return accept; } return reject; }
     }
 }
+export component RowCheckBox inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled;
+    in property <string> label;
+    callback toggled();
+    forward-focus: keys;
+    accessible-role: checkbox; accessible-label: root.label;
+    accessible-enabled: root.enabled; accessible-checkable: true; accessible-checked: root.checked;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: 15px; height: 15px; border-radius: 3px; border-width: 1px;
+        border-color: root.checked || keys.has-focus ? #315d8f : #667a94;
+        background: root.checked ? #315d8f : touch.has-hover ? #edf2fb : #ffffff;
+        if root.checked: Text {
+            text: "✓"; color: #ffffff; font-size: 12px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.toggled(); } }
+    keys := FocusScope {
+        width: 0px; height: 0px; enabled: root.enabled; focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
 export component LineEdit inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder-text;

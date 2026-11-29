@@ -23,11 +23,14 @@ def package(binary, output):
         bundle = pathlib.Path(directory) / output.name
         macos = bundle / "Contents/MacOS"
         macos.mkdir(parents=True)
-        (bundle / "Contents/Resources").mkdir()
+        resources = bundle / "Contents/Resources"
+        resources.mkdir()
         gui = macos / "private-archive-gui"
         shutil.copy2(binary, gui)
         gui.chmod(0o755)
-        shutil.copy2(ROOT / "scripts/private-archive-session.sh", bundle / "Contents/Resources/private-archive-session.sh")
+        shutil.copy2(ROOT / "scripts/private-archive-session.sh", resources)
+        icon = ROOT / "scripts/macos/PrivateArchive.icns"
+        shutil.copy2(icon, resources)
         launcher = macos / "private-archive-launcher"
         subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                         "-mmacosx-version-min=12.0", str(ROOT / "scripts/macos/launcher.c"),
@@ -36,6 +39,7 @@ def package(binary, output):
             "CFBundleDevelopmentRegion": "ja", "CFBundleDisplayName": "Private Archive",
             "CFBundleName": "Private Archive", "CFBundleExecutable": launcher.name,
             "CFBundleIdentifier": "local.private-archive.gui", "CFBundlePackageType": "APPL",
+            "CFBundleIconFile": icon.name,
             "CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "1",
             "LSMinimumSystemVersion": "12.0", "NSHighResolutionCapable": True,
         }

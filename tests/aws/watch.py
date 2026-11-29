@@ -16,6 +16,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 REPORT = ROOT / "docs/validation/aws-live.json"
+RECORDS = ROOT / "docs/archived"
 REQUIRED = ["three_copy_routes_content", "attributes_listing_reconcile",
             "ordinary_db_local_s3_local", "conditional_304_412_no_overwrite",
             "application_delete", "gui_real_s3_reconcile_and_shared_db",
@@ -46,7 +47,7 @@ def publish():
 | --- | --- |
 {rows}
 
-[数量台帳と実結果](validation/aws-live.json)を正本とする。CLI/GUI本体は既存の配備バイナリを使用し、Rustの再ビルドは行っていない。{remaining}
+[数量台帳と実結果](../validation/aws-live.json)を正本とする。CLI/GUI本体は既存の配備バイナリを使用し、Rustの再ビルドは行っていない。{remaining}
 
 ## 費用管理
 
@@ -57,7 +58,7 @@ def publish():
 - これは実請求額ではない。請求情報の遅延を停止条件にせず、操作前に数量枠を予約し、通常操作を上限368要求で停止して清掃枠32要求を残す。
 - 失敗・応答不明の操作も枠を消費する。SDK/AWS CLI/curlの要求再試行は無効。復元要求を繰り返さない。
 
-[単価の根拠](validation/aws-live-pricing.json): [S3 us-east-1公開料金](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/us-east-1/index.json)、[Deep Archive us-east-1公開料金](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3GlacierDeepArchive/current/us-east-1/index.json)。
+[単価の根拠](../validation/aws-live-pricing.json): [S3 us-east-1公開料金](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/us-east-1/index.json)、[Deep Archive us-east-1公開料金](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3GlacierDeepArchive/current/us-east-1/index.json)。
 
 ## 復元待ちと後始末
 
@@ -77,18 +78,17 @@ def publish():
 
 AWS CLI 2.18.3はPutObjectのIf-Match引数に未対応のため、この1要求だけcurl 8.7.1のSigV4を使い、資格情報は標準入力から渡した。現行ETagが変化したことを確認してから古いETagを送り、412と現行ETag不変を確認した。製品自身の412通知・再送しない経路は従来のHTTP/GUI試験を根拠とする。
 
-画像: [実S3から得た記録の詳細](validation/aws-live-gui-file.png)、[削除済み範囲へのGUI再照合](validation/aws-live-gui-empty.png)。
+画像: [実S3から得た記録の詳細](../validation/aws-live-gui-file.png)、[削除済み範囲へのGUI再照合](../validation/aws-live-gui-empty.png)。
 '''
-    (ROOT / "docs/AWS_VALIDATION.md").write_text(text)
-    for name,target in [("README.md","docs/AWS_VALIDATION.md"),("docs/FINAL_ACCEPTANCE.md","AWS_VALIDATION.md")]:
-        p = ROOT / name
-        content = p.read_text()
-        replacement = "<!-- aws-acceptance:start -->\n実AWS受入: **" + status + "**。[検証結果と費用台帳](" + target + ")。\n<!-- aws-acceptance:end -->"
-        if "<!-- aws-acceptance:start -->" not in content:
-            raise RuntimeError("missing status marker in " + name)
-        updated = re.sub(r"<!-- aws-acceptance:start -->.*?<!-- aws-acceptance:end -->",lambda _:replacement,content,flags=re.S)
-        if updated != content:
-            p.write_text(updated)
+    (RECORDS / "AWS_VALIDATION.md").write_text(text)
+    summary = RECORDS / "FINAL_ACCEPTANCE.md"
+    content = summary.read_text()
+    replacement = "<!-- aws-acceptance:start -->\n実AWS受入: **" + status + "**。[検証結果と費用台帳](AWS_VALIDATION.md)。\n<!-- aws-acceptance:end -->"
+    if "<!-- aws-acceptance:start -->" not in content:
+        raise RuntimeError("missing status marker in " + str(summary))
+    updated = re.sub(r"<!-- aws-acceptance:start -->.*?<!-- aws-acceptance:end -->",lambda _:replacement,content,flags=re.S)
+    if updated != content:
+        summary.write_text(updated)
     print(json.dumps({"time":dt.datetime.now(dt.timezone.utc).isoformat(),"phase":d["phase"],"complete":complete,"requests_reserved":d["requests_reserved"],"reserved_cost_usd":d.get("conservative_reserved_cost_usd")}),flush=True)
     return d
 

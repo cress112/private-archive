@@ -8,16 +8,33 @@ pub(crate) struct Session {
     pub console: Arc<Console>,
     pub cancel: CancelContext,
     signals: tokio::task::JoinHandle<()>,
+    painter: Option<tokio::task::JoinHandle<()>>,
     command: &'static str,
 }
 impl Session {
     pub async fn start(command: &'static str, level: LogLevel) -> Result<Self, OperationError> {
-        let console = Arc::new(Console::new(level)?);
+        let console = Arc::new(Console::new(command, level)?);
         // Register synchronously before starting command I/O.
         let mut interrupts =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
                 .map_err(|e| OperationError::new(ErrorKind::Io, "cli-signal", e.to_string()))?;
-        let cancel = CancelContext::new();
+        let mut cancel = CancelContext::new();
+        let painter = console.live_context(&cancel).map(|context| {
+            cancel = context;
+            let console = console.clone();
+            tokio::spawn(async move {
+                let mut period = tokio::time::interval(Duration::from_millis(125));
+                period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    period.tick().await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        console.draw_progress(false),
+                    )
+                    .await;
+                }
+            })
+        });
         let signal = cancel.clone();
         let display = console.clone();
         let signals = tokio::spawn(async move {
@@ -33,6 +50,7 @@ impl Session {
             console,
             cancel,
             signals,
+            painter,
             command,
         };
         let _ = ancillary(
@@ -57,6 +75,10 @@ impl Session {
         if result.is_err() {
             self.cancel.record_failure();
         }
+        if let Some(painter) = self.painter.take() {
+            painter.abort();
+            let _ = painter.await;
+        }
         if let Err(e) = &result {
             let _ = ancillary(
                 &self.cancel,
@@ -76,6 +98,13 @@ impl Session {
             ),
         )
         .await;
+        let _ = ancillary(
+            &self.cancel,
+            Duration::from_millis(100),
+            Duration::ZERO,
+            self.console.draw_progress(true),
+        )
+        .await;
         self.signals.abort();
         let _ = (&mut self.signals).await;
         let code = status(result.as_ref().err(), &self.cancel);
@@ -85,6 +114,9 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(painter) = &self.painter {
+            painter.abort();
+        }
         self.signals.abort();
         self.console.restore_flags();
     }

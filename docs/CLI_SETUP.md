@@ -1,18 +1,18 @@
 # CLIの導入と初回実行
 
-CLIの`cp`はlocal→S3 / S3→local / S3→S3、再帰・深さ・ignore・保存クラス・新規/上書きに対応する。設定はCLI/GUIで共有する。Phase 2では`cfg`・`ls`・明示的な再照合・S3インデックス取得/保存・複数URIの復元要求・確認付き削除も利用できる。[検証記録](PHASE2_VALIDATION.md)を参照。GUIも利用できる。[GUIの起動・macOSアプリ・操作手順](../crates/gui/README.md)を参照。保存済み通常版target/bin/private-archiveもPhase 2版へ更新済み。
+CLI は `cp`、`mv`、`rm`、`restore`、`reconcile`、`ls`、`cfg` を提供する。GUI と設定・インデックスを共有する。 [GUI の起動と操作](GUI.md)
 
 ## ビルドと起動
 
-Rust toolchainはCargo.tomlのrust-versionに従う。本体はSQLite/TLSをビルド時に取り込み、実行時のAWS CLI・sqlite3・Dockerを必要としない。認証を解決してから本体を起動する起動スクリプトにはAWS CLI v2が必要。OS標準ライブラリは使用する。
+配布済みの最新版は `target/bin/private-archive-latest`。以下はプロジェクトルートから実行する。`PRIVATE_ARCHIVE_BIN` で CLI ラッパーが使うバイナリを選べる。
 
 ```bash
-cargo build -p private-archive --locked
-./target/debug/private-archive --help
-./target/debug/private-archive cp --help
+./target/bin/private-archive-latest --help
+export PRIVATE_ARCHIVE_BIN="$PWD/target/bin/private-archive-latest"
+./scripts/private-archive.sh cp --help
 ```
 
-リリース用には`cargo build -p private-archive --release --locked`を使える。今回の実転送受入はx86_64 macOSの開発ビルドで実施し、release/ARM/Linuxの実機検証と区別する。バイナリをPATHへ配置するか、ラッパーで`PRIVATE_ARCHIVE_BIN`へ絶対パスを指定する。今回保存した通常buildは`target/bin/private-archive`、fixture buildは`target/fixtures/private-archive`。
+以下の `private-archive` は shell-scripts の CLI 関数、またはプロジェクト内の `./scripts/private-archive.sh` で実行できる。ソースから生成する場合は `Cargo.toml` の `rust-version` を使い、専用のビルド先を指定する。 [ビルド手順](BUILD_CACHE.md)
 
 設定の既定パスは`~/.private-archive/config.toml`。未作成でも既定値で起動し、暗黙に設定ファイルを作らない。
 
@@ -22,6 +22,7 @@ ignore = ["*.tmp", ".DS_Store"]
 location = "~/.private-archive/index.db"
 [copy]
 data-class = "standard"
+retry-count = 0
 [restore]
 tier = "Bulk"
 [logging]
@@ -39,6 +40,7 @@ private-archive cfg get logging.level
 private-archive cfg set logging.level warn
 private-archive cfg set index.location 's3://cress-archived-data/index.db'
 private-archive cfg set copy.data-class archived
+private-archive cfg set copy.retry-count 3
 private-archive cfg set restore.tier Bulk
 private-archive cfg set ignore '.DS_Store,*.tmp,a\,b'
 private-archive cfg unset logging.level
@@ -67,7 +69,7 @@ URIを省略すると、記録済みオブジェクトから導出したバケ�
 
 通常は1行1URI。制御文字・バックスラッシュを人向け出力ではescapeし、JSONでは元のURI文字列を保つ。詳細はタブ区切りの基本10項目、JSONも全10キーを出し、不明値はnull。日時はUTC RFC3339、バイト数は整数、権限は8進数文字列。仮想ディレクトリ/ルートのサイズ等は合算しない。復元期限が過去でも最後に記録した状態を表示する。
 
-ソートの6値はname-asc/name-desc、size-asc/size-desc、uri-asc/uri-desc。カンマ区切りを左から優先し、不明値は方向によらず最後、同値はURI昇順。名前は末尾の成分で、大小文字を区別する文字順。`size-asc,name-desc`はサイズ昇順・同サイズなら名前降順。空の条件・未知値・同じ属性の重複は入力エラー。通常/詳細/JSONで同じ全体順を使い、ページ内だけを並べ替えることはしない。
+ソートは `name`、`size`、`uri`、`extension` に `-asc` または `-desc` を付けて指定する。カンマ区切りを左から優先し、不明値は方向によらず最後、同値はURI昇順。名前は末尾の成分。名前と拡張子は大文字と小文字を区別する文字順。拡張子のないファイル、フォルダ、バケットの拡張子は空文字とし、末尾の `tar.gz` は一つの拡張子として扱う。`size-asc,name-desc` はサイズ昇順・同サイズなら名前降順。空の条件・未知値・同じ属性の重複は入力エラー。通常、詳細、JSONで同じ全体順を使い、ページをまたいで並べ替える。
 
 初回・詳細・JSON・再帰でもS3 APIを発行せず、認証情報を解決しない。S3保存先はローカルworking copyを参照し、なければ空の写しだけを初期化する。取得/再照合は明示操作の経路で行い、一覧で鮮度確認や不足値の追加HEADを行わない。破損時も自動再構築しない。
 
@@ -84,11 +86,11 @@ reconcileは指定した実ストアの状態を照会してインデックス�
 
 正常に確認した空の範囲は成功とし、その範囲内の古い記録を除去できる。全件ignoreは終了1で、削除照合へ進まない。通信/権限/インデックス反映の失敗や取消では取得済み反映を残し、未取得の記録を不存在として削除しない。自動リトライ・自動再照合は行わない。個々の再帰ignoreはdebug、直接指定はwarn、確認済み除外通知件数はinfo。
 
-ローカル/S3いずれのindex.locationでも使える。実ストア照会の実行検証はloopbackのfake/fixtureだけを使い、実AWSは最終フェーズまで行わない。
+ローカルと S3 のどちらの `index.location` でも使える。現行の回帰手順では Docker S3 とループバック HTTP を使う。 [検証手順](TESTING.md)
 
 ## S3に保存するインデックス
 
-index.locationをS3 URIへ設定すると、cp・rm・restore・reconcileの開始時に通常のDBファイルを取得して共有作業DBへ取り込み、その実行で変わった場合だけ終了時に1回保存する。取得時に確認したETagへのIf-Match、未作成ならIf-None-Matchで保存し、競合や応答不明でも再送・自動マージしない。本文はStandardで保存する。copy.data-classは適用しない。
+index.locationをS3 URIへ設定すると、cp・mv・rm・restore・reconcileの開始時に通常のDBファイルを取得して共有作業DBへ取り込み、その実行で変わった場合だけ終了時に1回保存する。取得時に確認したETagへのIf-Match、未作成ならIf-None-Matchで保存し、競合や応答不明でも再送・自動マージしない。本文はStandardで保存する。copy.data-classは適用しない。
 
 cpでインデックスの取得・取込・保存に失敗した場合はwarningを表示し、データ操作の成否は独立して返す。reconcileの必須処理が完了しない場合は終了1。途中失敗・Ctrl+Cでも、取得が正常に完了していれば確認済みの変更の保存を停止予算内で試みる。取得失敗・破損で保存基準を確立できない場合は上書きしない。
 
@@ -96,7 +98,7 @@ S3側の本文はローカルと同じ通常のDBファイルで、専用形式�
 
 転送最適化用の変更しないsnapshotとETagの対応は、DBの外の所有者専用キャッシュへ保存する。変更済みworking.dbを304応答で再利用せず、次の実行で前回未送信分を正しいものとして保護しない。通常lsは手元の写しを表示するだけなので、他端末の変更を反映したい場合は明示的にreconcileする。
 
-現在のインデックス転送は単一PUTを使い、5 GiBを超えるsnapshotは明示エラーにする。大容量データ本体のmultipart対応とは別の上限。使用中S3インデックスのデータ操作からの保護と、多重実行時の取込/条件付き保存競合は検証済み。移行・100万件の結果は[Phase 2検証記録](PHASE2_VALIDATION.md)で区別する。
+現在のインデックス転送は単一PUTを使い、5 GiBを超えるsnapshotは明示エラーにする。大容量データ本体のmultipart対応とは別の上限。使用中S3インデックスのデータ操作からの保護と、多重実行時の取込/条件付き保存競合は検証済み。移行・100万件の結果は[Phase 2検証記録](archived/PHASE2_VALIDATION.md)で区別する。
 
 ## 復元要求
 
@@ -133,7 +135,7 @@ private-archive rm s3://cress-archived-data/archive/ --recursive --ignore '*.tmp
 
 ## AWS の準備
 
-[Terraform定義](../terraform/environments/main/README.md)は構文・provider整合まで検証済み。利用者からIAMユーザ・ロールの作成と共有プロファイルの設定済みの報告を受けた。実AssumeRole、3方向コピー、インデックス往復、GUI再照合は成功した。Deep Archiveを含む現在地は[実AWS検証記録](AWS_VALIDATION.md)を参照。初回設定では、操作者がAWSコンソールで専用ユーザのアクセスキーを作成し、共有認証ファイルへ登録する。以下は形式の例で、値は実物へ置き換える。秘密値をプロジェクト・ドキュメント・Terraformへ保存しない。
+初回設定では、専用 IAM ユーザのアクセスキーを共有認証ファイルに登録し、そのユーザから専用ロールを引き受けるプロファイルを共有設定ファイルに登録する。以下の例はプレースホルダーを実際の値に置き換えて使う。秘密値の保存先は共有認証ファイルとする。 [Terraform 定義](../terraform/environments/main/README.md) · [過去の実 AWS 受入](archived/AWS_VALIDATION.md)
 
 `~/.aws/credentials`:
 
@@ -152,9 +154,7 @@ source_profile = private-archive-user
 region = us-east-1
 ```
 
-専用sourceユーザはこのroleへのAssumeRoleだけを許可する。**本体はSDKの標準認証チェーンを使い、プロファイル名・ロール名を指定しない。** `private-archive` は起動スクリプトが認証解決に使うプロファイル名であり、本体へ渡す設定ではない。
-
-ラッパーはAWS CLI v2の [`configure export-credentials`](https://docs.aws.amazon.com/cli/latest/reference/configure/export-credentials.html) で共有config/credentialsから認証情報を解決する。このrole profileではAWS CLIがAssumeRoleを実行し、アクセスキー・秘密キー・セッショントークンを取得する。SDK側にAssumeRoleを任せたり、`GetSessionToken`だけでS3操作したりする構成ではない。
+専用sourceユーザはこのroleへのAssumeRoleだけを許可する。本体は [SDKの標準認証チェーン](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/credproviders.html) を使う。起動スクリプトから渡された `AWS_PROFILE` をもとに、SDKがS3要求時に共有config/credentialsを参照し、AssumeRoleの認証情報を取得する。
 
 CLIの起動例（プロジェクトルート）:
 
@@ -163,23 +163,21 @@ CLIの起動例（プロジェクトルート）:
 ./scripts/private-archive.sh ls s3://cress-archived-data/ --recursive
 ```
 
-GUIも同じ解決処理を使う:
+macOS アプリも同じ認証解決処理を使う。
 
 ```bash
-./scripts/private-archive-gui.sh
-# macOSでは同じ認証ラッパーを同梱した.appを開くことも可能
 open 'target/apps/Private Archive.app'
 ```
 
-`PRIVATE_ARCHIVE_AWS_PROFILE`でラッパーが使う外部プロファイルを変更できる（未指定は`private-archive`）。`AWS_CONFIG_FILE`/`AWS_SHARED_CREDENTIALS_FILE`による共有ファイルの選択も可能。リージョンは`AWS_REGION`→`AWS_DEFAULT_REGION`→選択プロファイルのregionの順に解決する。AWS CLIはPATHまたはmacOSで一般的な`/usr/local/bin`・`/opt/homebrew/bin`から探す。
+プロファイルは `PRIVATE_ARCHIVE_AWS_PROFILE`、親シェルの `AWS_PROFILE`、既定の `private-archive` の順に選ぶ。`AWS_CONFIG_FILE` と `AWS_SHARED_CREDENTIALS_FILE` も引き継ぐ。リージョンは `AWS_REGION`、`AWS_DEFAULT_REGION`、選択プロファイルの設定の順に解決する。このビルドではSDKの `credential_process` と IAM Identity Center の機能は無効。
 
-CLI/GUIの起動スクリプトと.appのnativeランチャーは、プロジェクト内の共通の [private-archive-session.sh](../scripts/private-archive-session.sh) を実行する。親の直接認証・role/web/container認証・endpoint指定を外し、選択プロファイルを解決してから、認証情報とリージョンを**環境変数**で本体へ渡す。本体へ`AWS_PROFILE`/`AWS_DEFAULT_PROFILE`は渡さず、親shellの環境や共有ファイルも変更しない。認証情報をコマンド引数や一時ファイルへ書かず、取得結果をshellコードとしてevalしない。解決に失敗した場合は本体を起動しない。
+CLI のラッパーと macOS アプリのランチャーは共通スクリプトを使う。子プロセスに残っている直接認証、role・web identity・container認証、endpoint指定を外し、選択した `AWS_PROFILE` を渡して本体を起動する。親シェルの環境と共有ファイルは保持する。 [private-archive-session.sh](../scripts/private-archive-session.sh)
 
-起動・認証処理はプロジェクト内の`scripts/`を正本とする。`private-archive.sh` / `private-archive-gui.sh`は実行用の入口で、sourceしない。本体はこのプロジェクトの`target/bin/`を既定とし、必要なら`PRIVATE_ARCHIVE_BIN` / `PRIVATE_ARCHIVE_GUI_BIN`で変更する。認証処理を他の場所へ複製しない。
+起動・認証処理はプロジェクト内の `scripts/` を正本とする。CLI は `./scripts/private-archive.sh` から起動する。CLI 本体はこのプロジェクトの `target/bin/` を既定とし、必要なら `PRIVATE_ARCHIVE_BIN` で変更する。
 
-認証解決はラッパーの起動時に行うため、その段階でSTSやcredential_processが動く場合がある。本体の`ls`やGUIの通常閲覧は、従来どおりS3を照会しない。認証解決なしでローカル参照だけを行う場合は`./target/bin/private-archive ls`や`./target/bin/private-archive-gui`で本体を直接起動できる。
+認証はS3要求時に取得する。`ls` とGUIの通常閲覧はローカルインデックスを参照する。直接起動する場合は `AWS_PROFILE=private-archive` を指定できる。AWSのアクセスキー環境変数が設定されている場合、直接起動ではSDKがそれらを優先する。
 
-渡した認証情報はそのプロセスで固定され、期限切れ後に本体が名前付きプロファイルへ戻って更新することはない。CLIは次の実行時、GUIは再起動時にラッパーが再解決する。このIaCのrole sessionは最大1時間。MFA入力が必要なプロファイルは端末からラッパーを実行して認証するなど、入力可能な外部認証経路を使う。実AssumeRoleと必要なS3操作は確認済み。[実AWS検証記録](AWS_VALIDATION.md)を参照。
+有効期限が分かる認証情報は、期限の2分前から次の要求時に再取得する。S3が明示的に `ExpiredToken` を返した場合は再取得し、同じ要求を新しい署名で1回再送する。multipartは同じUpload IDとパート番号を使う。並列要求がすでに更新した認証は再利用する。再取得に失敗した場合や固定の環境トークンが返った場合は失効エラーを返す。このIaCのrole sessionは最大1時間。以前の実AWS試験は [実AWS検証記録](archived/AWS_VALIDATION.md) を参照。
 
 ## cp の使い方
 
@@ -192,16 +190,40 @@ private-archive cp s3://cress-archived-data/archive/ s3://cress-archived-data/se
 private-archive cp ./file s3://cress-archived-data/archive/file --data-class archived
 ```
 
-`standard`が既定。`archived`はS3 Deep Archiveで、復元要求はrestoreで実行する。復元前・復元中のオブジェクトを取得/コピーしようとするとエラーにする。Deep Archive固有の実AWS挙動・課金・復元は今回のDocker試験では確認していない。
+`standard` が既定。`archived` は S3 Deep Archive で、復元要求は `restore` で実行する。復元前・復元中のオブジェクトを取得・コピーしようとするとエラーになる。
 
 再帰は指定ディレクトリ/prefixの中身を配置し、元のディレクトリ名を余分に追加しない。深さの直下は1。`--recursive-depth`は`--recursive`と併用し、0は入力エラー。非再帰のS3宛先がbucket root/末尾slashなら元basenameを追加する。
 
 再帰では`.DS_Store`・`.git/`を含む隠し名も既定で対象となる。除外には設定ignoreまたは`--ignore`を明示する。`--ignore '*.tmp,cache/'`は設定のリスト全体を置換し、`--ignore ''`で解除する。`\,`は文字としてのカンマ、`\\`は文字としてのバックスラッシュ。それ以外のescapeはgitignore記法へ渡す。コピー元と配置先の片方でも該当すればskipする。個々の再帰除外はdebug、直接指定の除外はwarn、実際に確認した除外通知件数はinfoで表示する。ignoreされたsymlinkはskip、それ以外のsymlink/FIFO/socket/deviceはエラー。空ディレクトリ・圧縮・集約・owner保存は行わない。
 
+## 同じリモートストア内の移動
+
+配布済みの移動対応版は `target/bin/private-archive-latest`。起動スクリプトで AWS プロファイルを選ぶ場合は、`PRIVATE_ARCHIVE_BIN` にこのバイナリの絶対パスを指定する。
+
+```sh
+private-archive mv s3://example-bucket/archive/old.txt s3://example-bucket/archive/new.txt
+private-archive mv s3://example-bucket/archive/old/ s3://example-bucket/archive/new/ --recursive
+```
+
+`mv` は同じ S3 接続先のオブジェクトを移動する。再帰では配下の相対キーを維持し、`--recursive-depth` と共有 ignore が適用される。コピー前に全宛先を確認し、既存キーがあれば対象パスを警告して終了する。保護対象の管理インデックスと、同じバケット内で重なる移動プレフィックスは入力エラーになる。
+
+コピーはサーバー側で行い、元の保存クラスを維持する。未復元のアーカイブは先に復元する。全コピーの検証後に、元の ETag が一致するものを削除する。途中で失敗すると宛先に確認済みのコピーが残る場合があり、コピー数と削除数をエラーに表示する。 [S3 の条件付きコピー](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html) · [S3 の条件付き削除](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
+
+マルチパート移動は既存の `cp` と同じ属性転送を使う。元のファイル日時・作成時刻・モードを引き継ぐ。任意の S3 メタデータやタグには引き継ぎの制約がある。
+
 ## 成否・途中失敗・取消
 
+`cp`、`rm`、`mv` の端末表示では、進行中のファイルを1件1行で表示する。確認済みの結果はその行で `copy ... (12.33KB 12334bytes)` などの結果表示に切り替わる。全体バーの `progress: 12/40 [###-------]` は、処理計画に含まれるオブジェクトの完了件数を示す。`mv` はコピー済みの件数を併記し、全体バーは元の削除が確認された時点で進む。
+
+`cp`、`rm`、`mv`、`restore`、`reconcile` の実行中、最下行に S3 SDK の API 名と対象 URI を表示する。並行時は実行中のうち最後に開始した呼び出しを表示し、合間には `S3 SDK（直近）` として最後の呼び出しを表示する。操作終了時にこの行が消え、結果と全体バーが残る。
+
+進捗は標準エラー出力が端末で INFO ログを許す場合に表示する。削除の入力待ちは再描画を止める。標準出力をファイルやパイプに向けた場合は従来の結果形式を使う。表示領域が足りない場合、完了した行をスクロールバックに送り、実行中の行と全体バーを表示する。
+
 - 全コピー元と対応する宛先を事前照会し、独立したdisk manifestをsealしてから本文転送する。後半の照会・衝突・manifest保存の失敗では本文転送0回。
-- 最初の要求操作失敗で新規処理を止める。自動リトライ、途中再開、全体rollbackは行わない。再実行は各ファイルの先頭から。
+- 事前照会は最大8件、本文転送は最大2ファイルまで並行に進める。S3へのPUT・CopyObject・パート送信は1操作あたり合計最大4リクエスト。同じバケット内でコピー元と宛先のprefixが重なる場合は、既存の列挙順で1件ずつ処理する。
+- `copy.retry-count` の既定は `0`。`cp --retry-count N` はその実行だけ設定を上書きする。タイムアウト・接続断・一時的なS3エラーに対し、各ファイルで事前照会と転送を合わせて最大 `N` 回、1秒、2秒、4秒と待って再試行する。転送はそのファイルの先頭からやり直す。権限エラー、入力エラー、一覧取得の失敗は即時に返す。
+- 明示的な `ExpiredToken` への認証更新とS3要求の1回の再送は、`--retry-count` の回数に含まない。
+- リトライ対象外の失敗や回数を使い切った失敗で新規処理を止める。直前のS3書き込みの成否が不明な場合、有効にしたリトライによって同じキーへの書き込みが再発行される。S3のバージョニングが有効なら追加バージョンが作られることがある。
 - downloadは同じディレクトリの一時ファイルでサイズ・EOF・可能なchecksumを検証してから置換する。元のmtime/creation/permissionsはbest effort。取得不能・OS非対応・復元失敗はwarningとし、本文成功を覆さない。
 - インデックスは実データの写し。破損・利用不能・反映失敗をwarningにしてコピーを続行し、破損ファイルを空に置換しない。インデックスだけで転送の実行判断をしない。写しを作り直す場合は、以下のように新しい保存先を明示して再照合する。
 - 成功ごとに元URI・宛先URI・bytesをstdoutへ1行出力する。診断と完了件数の進捗はstderr。途中失敗でも確定成功の表示・index反映を試みる。
@@ -230,4 +252,4 @@ private-archive ls s3://cress-archived-data/archive/ --recursive --json
 
 ## Docker での再現
 
-実AWSの認証・バケット・Terraform適用を使わずに、[fixture手順](../tests/s3/README.md)とPhase 1検証記録のcommandを使う。endpoint注入は`test-fixtures` buildだけの機能で、明示config/indexと固定dummy認証を必須にし、namespaceも実AWSと分ける。通常buildのCLIにはendpoint注入機能を含めない。
+検証用の `test-fixtures` ビルドと専用設定・専用インデックスを使う。Docker の起動、検証用バイナリの作成、端末と GUI の検証コマンドは共通手順に記載する。 [検証手順](TESTING.md)

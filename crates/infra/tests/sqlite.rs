@@ -336,3 +336,17 @@ async fn reconcile_control_cancels_deletion_and_worker_shutdown_is_observed() {
     assert!(db.get(&id("new")).await.unwrap().is_some());
     db.close().await.unwrap();
 }
+#[test]
+fn remote_scheme_keeps_the_existing_json_representation() {
+    for (wire, typed) in [
+        ("s3", RemoteScheme::S3),
+        ("unrecognized", RemoteScheme::Unknown("unrecognized".into())),
+    ] {
+        let original = serde_json::json!({
+            "namespace": "aws", "scheme": wire, "authority": "bucket", "key": "object"
+        });
+        let id: ObjectId = serde_json::from_value(original.clone()).unwrap();
+        assert_eq!(id.scheme, typed);
+        assert_eq!(serde_json::to_value(id).unwrap(), original);
+    }
+}

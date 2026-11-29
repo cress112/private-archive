@@ -24,6 +24,7 @@ pub struct Settings {
     pub config_path: PathBuf,
     pub index_location: Effective<Location>,
     pub data_class: Effective<DataClass>,
+    pub copy_retry_count: Effective<u32>,
     pub restore_tier: Effective<RestoreTier>,
     pub ignore: Effective<Vec<String>>,
     pub log_level: Effective<LogLevel>,
@@ -33,6 +34,7 @@ pub struct Settings {
 pub struct Overrides {
     pub index_location: Option<std::ffi::OsString>,
     pub data_class: Option<String>,
+    pub copy_retry_count: Option<u32>,
     pub restore_tier: Option<String>,
     pub ignore: Option<Vec<String>>,
     pub log_level: Option<String>,
@@ -107,6 +109,8 @@ struct Index {
 struct Copy {
     #[serde(rename = "data-class")]
     data_class: Option<String>,
+    #[serde(rename = "retry-count")]
+    retry_count: Option<u32>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -276,6 +280,7 @@ fn resolve_document(
             runtime_index,
         ),
         data_class: choose(DataClass::Standard, file_class, runtime_class),
+        copy_retry_count: choose(0, doc.copy.retry_count, overrides.copy_retry_count),
         restore_tier: choose(RestoreTier::Bulk, file_tier, runtime_tier),
         ignore: choose(vec![], doc.ignore, overrides.ignore),
         log_level: choose(LogLevel::Info, file_level, runtime_level),

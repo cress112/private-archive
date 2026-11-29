@@ -12,6 +12,7 @@ fn entry(source: Location, destination: Location) -> ResolvedCopy {
         route: CopyRoute::new(source, destination).unwrap(),
         source_metadata: meta,
         destination_observation: DestinationObservation::Missing,
+        retries_used: 0,
     }
 }
 #[tokio::test]

@@ -16,6 +16,8 @@ pub enum SortTerm {
     SizeDesc,
     UriAsc,
     UriDesc,
+    ExtensionAsc,
+    ExtensionDesc,
 }
 impl SortTerm {
     pub fn as_str(self) -> &'static str {
@@ -26,13 +28,16 @@ impl SortTerm {
             Self::SizeDesc => "size-desc",
             Self::UriAsc => "uri-asc",
             Self::UriDesc => "uri-desc",
+            Self::ExtensionAsc => "extension-asc",
+            Self::ExtensionDesc => "extension-desc",
         }
     }
     fn field(self) -> u8 {
         match self {
             Self::NameAsc | Self::NameDesc => 0,
             Self::SizeAsc | Self::SizeDesc => 1,
-            _ => 2,
+            Self::UriAsc | Self::UriDesc => 2,
+            Self::ExtensionAsc | Self::ExtensionDesc => 3,
         }
     }
 }
@@ -46,9 +51,9 @@ impl FromStr for SortTerm {
             "size-desc" => Ok(Self::SizeDesc),
             "uri-asc" => Ok(Self::UriAsc),
             "uri-desc" => Ok(Self::UriDesc),
-            _ => Err(
-                "sort must use name-asc/name-desc, size-asc/size-desc or uri-asc/uri-desc".into(),
-            ),
+            "extension-asc" => Ok(Self::ExtensionAsc),
+            "extension-desc" => Ok(Self::ExtensionDesc),
+            _ => Err("sort must use name, size, uri or extension followed by -asc or -desc".into()),
         }
     }
 }
@@ -125,6 +130,25 @@ impl IndexEntry {
             &self.id.key
         };
         key.rsplit('/').next().unwrap_or("")
+    }
+
+    pub fn extension(&self) -> &str {
+        if self.kind != IndexEntryKind::Object {
+            return "";
+        }
+        let name = self.name();
+        let Some((stem, extension)) = name.rsplit_once('.') else {
+            return "";
+        };
+        if stem.is_empty() {
+            return "";
+        }
+        let component = stem.rsplit('.').next().unwrap_or_default();
+        if component.eq_ignore_ascii_case("tar") && extension.eq_ignore_ascii_case("gz") {
+            &name[stem.len() - component.len()..]
+        } else {
+            extension
+        }
     }
 }
 #[derive(Debug, Clone)]

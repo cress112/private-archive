@@ -38,6 +38,8 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     Cp(CopyArgs),
+    /// Move objects or a recursive prefix within one remote store.
+    Mv(MoveArgs),
     /// Display effective settings, or explicitly create/edit the TOML file.
     Cfg(ConfigArgs),
     /// List the local index only; even the first call makes no store requests.
@@ -122,7 +124,12 @@ pub struct ListArgs {
     pub detail: bool,
     #[arg(long)]
     pub json: bool,
-    #[arg(long, default_value = "uri-asc", value_name = "KEY[,KEY...]")]
+    #[arg(
+        long,
+        default_value = "uri-asc",
+        value_name = "KEY[,KEY...]",
+        help = "Sort by name, size, URI, or extension (-asc/-desc)"
+    )]
     pub sort: SortSpec,
 }
 
@@ -159,6 +166,7 @@ pub enum ConfigCommand {
 
 pub enum PreparedCommand {
     Copy(PreparedCopy),
+    Move(PreparedMove),
     Config(PreparedConfig),
     List(PreparedList),
     Reconcile(PreparedReconcile),
@@ -206,7 +214,7 @@ impl From<archive_config::ConfigError> for PreparationError {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "All selected sources and destinations are resolved before transfer. The first operation failure stops new files; completed files remain. Downloads replace a destination only after body verification. Index and attribute failures are warnings. No automatic retry or resume. Hidden names are included unless explicitly ignored with configuration or --ignore; empty --ignore clears configured patterns. Results: stdout; diagnostics/progress: stderr. Exit: 0 success/warnings, 1 failure/unknown/no-targets, 2 invalid input, 130 Ctrl+C. Ctrl+C allows up to 50 seconds for cleanup; a second signal forces exit."
+    after_help = "All selected sources and destinations are resolved before transfer. A terminal operation failure stops new files; completed files remain. Downloads replace a destination only after body verification. Index and attribute failures are warnings. Transient S3 errors use the per-file retry count (default: 0); transfers restart at the beginning of the file. Hidden names are included unless explicitly ignored with configuration or --ignore; empty --ignore clears configured patterns. Results: stdout; diagnostics/progress: stderr. Exit: 0 success/warnings, 1 failure/unknown/no-targets, 2 invalid input, 130 Ctrl+C. Ctrl+C allows up to 50 seconds for cleanup; a second signal forces exit."
 )]
 pub struct CopyArgs {
     pub source: OsString,
@@ -217,6 +225,12 @@ pub struct CopyArgs {
     pub recursive_depth: Option<u32>,
     #[arg(long, value_parser = ["standard", "archived"])]
     pub data_class: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Override copy.retry-count (additional attempts per file, default: 0)"
+    )]
+    pub retry_count: Option<u32>,
 }
 
 pub struct PreparedCopy {
@@ -229,6 +243,27 @@ pub struct PreparedCopy {
     pub destination: Location,
 }
 
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Checks all destination keys before copying. Existing keys cause an error and are reported. Originals are deleted only after all copies are verified. An interrupted or failed move may leave copies at the destination. Both paths must be S3 URIs using the same store."
+)]
+pub struct MoveArgs {
+    pub source: OsString,
+    pub destination: OsString,
+    #[arg(long, short = 'r')]
+    pub recursive: bool,
+    #[arg(long, value_name = "N", requires = "recursive", value_parser = clap::value_parser!(u32).range(1..))]
+    pub recursive_depth: Option<u32>,
+}
+
+pub struct PreparedMove {
+    pub paths: Paths,
+    pub settings: Settings,
+    pub request: archive_sync::MoveRequest,
+    #[cfg(feature = "test-fixtures")]
+    pub test_endpoint: Option<String>,
+}
+
 impl Cli {
     pub fn prepare(self) -> Result<PreparedCommand, PreparationError> {
         let restore_targets = match &self.command {
@@ -236,9 +271,9 @@ impl Cli {
             _ => None,
         };
         let paths = Paths::from_env()?;
-        let data_class = match &self.command {
-            Command::Cp(args) => args.data_class.clone(),
-            _ => None,
+        let (data_class, copy_retry_count) = match &self.command {
+            Command::Cp(args) => (args.data_class.clone(), args.retry_count),
+            _ => (None, None),
         };
         let settings = archive_config::load(
             &paths,
@@ -246,12 +281,51 @@ impl Cli {
             Overrides {
                 index_location: self.index_location,
                 data_class,
+                copy_retry_count,
                 restore_tier: self.restore_tier,
                 ignore: self.ignore.as_deref().map(parse_ignore_list),
                 log_level: self.log_level,
             },
         )?;
         let args = match self.command {
+            Command::Mv(args) => {
+                let parse = |value: &OsString| -> Result<Location, PreparationError> {
+                    let Location::Remote(id) = Location::parse(value, &paths.cwd)? else {
+                        return Err("mv expects two S3 URIs".into());
+                    };
+                    #[cfg(feature = "test-fixtures")]
+                    let id = if let Some(endpoint) = self.test_endpoint.as_deref() {
+                        let mut id = id;
+                        id.namespace = archive_infra::S3Store::fixture_namespace(endpoint)
+                            .map_err(|error| error.to_string())?;
+                        id
+                    } else {
+                        id
+                    };
+                    Ok(Location::Remote(id))
+                };
+                let request = archive_sync::MoveRequest {
+                    source: Selection::new(
+                        parse(&args.source)?,
+                        args.recursive,
+                        args.recursive_depth.and_then(std::num::NonZeroU32::new),
+                        &paths.cwd,
+                    )
+                    .map_err(|error| error.to_string())?,
+                    destination: parse(&args.destination)?,
+                    cwd: paths.cwd.clone(),
+                    ignore: settings.ignore.value.clone(),
+                    protected: None,
+                };
+                request.validate().map_err(|error| error.to_string())?;
+                return Ok(PreparedCommand::Move(PreparedMove {
+                    paths,
+                    settings,
+                    request,
+                    #[cfg(feature = "test-fixtures")]
+                    test_endpoint: self.test_endpoint,
+                }));
+            }
             Command::Rm(args) => {
                 let Location::Remote(root) = Location::parse(&args.uri, &paths.cwd)? else {
                     return Err("rm expects a store URI".into());
@@ -446,7 +520,9 @@ impl Cli {
 
 mod cfg;
 mod ls;
+mod move_command;
 mod output;
+mod progress;
 mod reconcile;
 mod remove;
 mod restore;

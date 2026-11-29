@@ -15,7 +15,7 @@
 | Deep Archive復元後の取得・内容一致 | 成功 |
 | 試験後の空バケット | 成功 |
 
-[数量台帳と実結果](validation/aws-live.json)を正本とする。CLI/GUI本体は既存の配備バイナリを使用し、Rustの再ビルドは行っていない。試験データは全て清掃し、バケットが空であることを確認した。
+[数量台帳と実結果](../validation/aws-live.json)を正本とする。CLI/GUI本体は既存の配備バイナリを使用し、Rustの再ビルドは行っていない。試験データは全て清掃し、バケットが空であることを確認した。
 
 ## 費用管理
 
@@ -26,7 +26,7 @@
 - これは実請求額ではない。請求情報の遅延を停止条件にせず、操作前に数量枠を予約し、通常操作を上限368要求で停止して清掃枠32要求を残す。
 - 失敗・応答不明の操作も枠を消費する。SDK/AWS CLI/curlの要求再試行は無効。復元要求を繰り返さない。
 
-[単価の根拠](validation/aws-live-pricing.json): [S3 us-east-1公開料金](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/us-east-1/index.json)、[Deep Archive us-east-1公開料金](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3GlacierDeepArchive/current/us-east-1/index.json)。
+[単価の根拠](../validation/aws-live-pricing.json): [S3 us-east-1公開料金](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/us-east-1/index.json)、[Deep Archive us-east-1公開料金](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3GlacierDeepArchive/current/us-east-1/index.json)。
 
 ## 復元待ちと後始末
 
@@ -46,4 +46,4 @@
 
 AWS CLI 2.18.3はPutObjectのIf-Match引数に未対応のため、この1要求だけcurl 8.7.1のSigV4を使い、資格情報は標準入力から渡した。現行ETagが変化したことを確認してから古いETagを送り、412と現行ETag不変を確認した。製品自身の412通知・再送しない経路は従来のHTTP/GUI試験を根拠とする。
 
-画像: [実S3から得た記録の詳細](validation/aws-live-gui-file.png)、[削除済み範囲へのGUI再照合](validation/aws-live-gui-empty.png)。
+画像: [実S3から得た記録の詳細](../validation/aws-live-gui-file.png)、[削除済み範囲へのGUI再照合](../validation/aws-live-gui-empty.png)。

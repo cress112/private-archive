@@ -25,7 +25,7 @@ async fn run(
     cancel.check("reconcile")?;
     #[cfg(feature = "test-fixtures")]
     let store = match &prepared.test_endpoint {
-        Some(endpoint) => S3Store::for_test(endpoint)?,
+        Some(endpoint) => S3Store::for_test_operation(endpoint, cancel)?,
         None => S3Store::from_env(cancel).await?,
     };
     #[cfg(not(feature = "test-fixtures"))]

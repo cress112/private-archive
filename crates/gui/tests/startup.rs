@@ -21,7 +21,7 @@ fn shared_settings_preserve_all_origins_and_runtime_overrides_without_saving() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let config = root.join("config.toml");
-    let contents = "ignore = ['folder/**']\n[index]\nlocation = 'configured.db'\n[copy]\ndata-class = 'archived'\n[restore]\ntier = 'Standard'\n[logging]\nlevel = 'warn'\n";
+    let contents = "ignore = ['folder/**']\n[index]\nlocation = 'configured.db'\n[copy]\ndata-class = 'archived'\nretry-count = 3\n[restore]\ntier = 'Standard'\n[logging]\nlevel = 'warn'\n";
     std::fs::write(&config, contents).unwrap();
     let file = prepared(root, &["--config", "config.toml"]);
     assert_eq!(
@@ -30,6 +30,8 @@ fn shared_settings_preserve_all_origins_and_runtime_overrides_without_saving() {
     );
     assert_eq!(file.settings.index_location.origin, Origin::ConfigFile);
     assert_eq!(file.settings.data_class.value, DataClass::Archived);
+    assert_eq!(file.settings.copy_retry_count.value, 3);
+    assert_eq!(file.settings.copy_retry_count.origin, Origin::ConfigFile);
     assert_eq!(file.settings.restore_tier.value, RestoreTier::Standard);
     assert_eq!(file.settings.ignore.value, ["folder/**"]);
     assert_eq!(file.settings.log_level.value, LogLevel::Warn);
@@ -42,6 +44,8 @@ fn shared_settings_preserve_all_origins_and_runtime_overrides_without_saving() {
             "runtime.db",
             "--data-class",
             "standard",
+            "--retry-count",
+            "0",
             "--restore-tier",
             "Bulk",
             "--ignore",
@@ -56,6 +60,8 @@ fn shared_settings_preserve_all_origins_and_runtime_overrides_without_saving() {
     );
     assert_eq!(runtime.settings.index_location.origin, Origin::Runtime);
     assert_eq!(runtime.settings.data_class.value, DataClass::Standard);
+    assert_eq!(runtime.settings.copy_retry_count.value, 0);
+    assert_eq!(runtime.settings.copy_retry_count.origin, Origin::Runtime);
     assert_eq!(runtime.settings.restore_tier.value, RestoreTier::Bulk);
     assert!(runtime.settings.ignore.value.is_empty());
     assert_eq!(runtime.settings.log_level.value, LogLevel::Trace);
@@ -93,6 +99,7 @@ fn help_and_invalid_arguments_do_not_need_home_or_a_window() {
         "--config",
         "--index-location",
         "--data-class",
+        "--retry-count",
         "--restore-tier",
         "--ignore",
         "--log-level",
@@ -111,6 +118,14 @@ fn help_and_invalid_arguments_do_not_need_home_or_a_window() {
             .exit_code(),
         2
     );
+    for invalid in ["-1", "4294967296"] {
+        assert_eq!(
+            GuiArgs::try_parse_from(["gui", "--retry-count", invalid])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+    }
 }
 
 #[tokio::test]
@@ -119,6 +134,8 @@ async fn first_local_startup_is_empty_and_does_not_create_configuration() {
     let app = prepared(temp.path(), &[]);
     assert_eq!(app.settings.log_level.value, LogLevel::Info);
     assert_eq!(app.settings.log_level.origin, Origin::BuiltIn);
+    assert_eq!(app.settings.copy_retry_count.value, 0);
+    assert_eq!(app.settings.copy_retry_count.origin, Origin::BuiltIn);
     let listing = app.open_roots(BrowseControl::default()).await.unwrap();
     assert_eq!(listing.summary().entries, 0);
     assert!(listing.page(0).await.unwrap().entries.is_empty());

@@ -1,14 +1,15 @@
 //! Explicit store path. Browsing never calls this composition.
-use crate::{GuiArgs, PreparedGui, browser::input};
+use crate::{GuiArgs, PreparedGui, browser::input, operations};
 use archive_domain::*;
 use archive_index::*;
-use archive_infra::{ManagedIndex, S3Store};
+use archive_infra::ManagedIndex;
 use archive_sync::*;
 use std::{num::NonZeroU32, sync::Arc};
 
 pub enum Target {
     Top,
     Selected(Box<IndexEntry>),
+    Direct(ReconcileRequest),
     Roots(Arc<dyn IndexListing>),
 }
 pub async fn execute(
@@ -28,14 +29,8 @@ pub async fn execute(
             signal.cancelled().await;
             stop.cancel();
         }));
-        let path = archive_infra::prepare_index_path(
-            &prepared.paths.home,
-            &prepared.settings.index_location.value,
-            &prepared.namespace,
-        )?;
-        let index = archive_infra::SqliteIndex::open(path).await?;
-        let listing = index
-            .browse(
+        let listing = prepared
+            .browse_local(
                 BrowseRequest {
                     target: BrowseTarget::Roots { ignore: vec![] },
                     projection: BrowseProjection::Exact,
@@ -44,10 +39,8 @@ pub async fn execute(
                 control,
             )
             .await;
-        let closed = index.close().await;
         drop(bridge);
         let listing = listing?;
-        closed?;
         Target::Roots(Arc::from(listing))
     } else {
         target
@@ -58,6 +51,10 @@ pub async fn execute(
     match &target {
         Target::Selected(entry) if entry.id.namespace != prepared.namespace => {
             return Err(input("選択対象は現在の接続先の記録ではありません"));
+        }
+        Target::Direct(request) if !matches!(&request.selection.root, Location::Remote(id) if id.namespace == prepared.namespace && id.scheme == RemoteScheme::S3) =>
+        {
+            return Err(input("操作対象は現在の接続先の記録ではありません"));
         }
         Target::Roots(listing) => {
             let mut start = 0;
@@ -78,17 +75,7 @@ pub async fn execute(
         }
         _ => {}
     }
-    cancel.check("gui-reconcile")?;
-    #[cfg(feature = "test-fixtures")]
-    let store = match &args.test_endpoint {
-        Some(endpoint) => S3Store::for_test(endpoint)?,
-        None => S3Store::from_env(cancel).await?,
-    };
-    #[cfg(not(feature = "test-fixtures"))]
-    let store = {
-        let _ = args;
-        S3Store::from_env(cancel).await?
-    };
+    let store = operations::store(args, prepared, cancel).await?;
     // Validate only the selected scope identities, never fetch bucket discovery.
     let index = ManagedIndex::open(
         &prepared.paths.home,
@@ -113,15 +100,12 @@ pub async fn execute(
                 return Err(input("選択対象は現在の接続先の記録ではありません"));
             }
             let exact = entry.kind == IndexEntryKind::Object;
-            let mut selection = Selection::new(
+            let selection = Selection::new(
                 Location::Remote(entry.id),
                 !exact,
                 if exact { None } else { depth },
                 &prepared.paths.cwd,
             )?;
-            if exact {
-                selection.max_depth = None;
-            }
             let result = engine
                 .reconcile(
                     &ReconcileRequest {
@@ -139,6 +123,7 @@ pub async fn execute(
         };
         match target {
             Target::Top => unreachable!(),
+            Target::Direct(request) => return engine.reconcile(&request, observer, cancel).await,
             Target::Selected(entry) => reconcile(*entry).await?,
             Target::Roots(listing) => {
                 let mut start = 0;

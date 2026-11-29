@@ -205,20 +205,24 @@ impl IndexFileSession for Session {
             self.loaded = true;
             let cached = cached(&self.cache, cancel).await;
             let id = self.store.id(&self.location, true)?;
+            let store = &self.store;
+            let location = &self.location;
+            let cached_etag = cached.as_ref().map(|(_, etag)| etag);
             enum Fetched {
                 File(Box<aws_sdk_s3::operation::get_object::GetObjectOutput>),
                 NotModified,
                 Missing,
             }
             let response = read_request(
-                async {
-                    match self
-                        .store
+                store.authenticated(cancel, |config| async move {
+                    match store
                         .client
                         .get_object()
                         .bucket(&id.authority)
                         .key(&id.key)
-                        .set_if_none_match(cached.as_ref().map(|(_, etag)| etag.clone()))
+                        .set_if_none_match(cached_etag.cloned())
+                        .customize()
+                        .config_override(config)
                         .send()
                         .await
                     {
@@ -226,10 +230,10 @@ impl IndexFileSession for Session {
                         Err(e) => match e.raw_response().map(|r| r.status().as_u16()) {
                             Some(304) => Ok(Fetched::NotModified),
                             Some(404) => Ok(Fetched::Missing),
-                            _ => Err(sdk_error("index-file-get", &self.location, e, false)),
+                            _ => Err(sdk_error("index-file-get", location, e, false)),
                         },
                     }
-                },
+                }),
                 cancel,
             )
             .await?;
@@ -314,33 +318,37 @@ impl IndexFileSession for Session {
                     "index exceeds the single-request S3 upload limit",
                 ));
             }
-            let body = ByteStream::read_from()
-                .path(snapshot.path())
-                .build()
-                .await
-                .map_err(io)?;
             let id = self.store.id(&self.location, true)?;
-            let mut request = self
-                .store
-                .client
-                .put_object()
-                .bucket(&id.authority)
-                .key(&id.key)
-                .storage_class(StorageClass::Standard)
-                .content_length(length as i64)
-                .body(body);
-            request = match &self.baseline {
-                Baseline::Version(etag) => request.if_match(etag),
-                Baseline::Missing => request.if_none_match("*"),
-                Baseline::Unknown => unreachable!(),
-            };
+            let store = &self.store;
+            let location = &self.location;
+            let baseline = &self.baseline;
             let output = mutate(
-                async {
+                store.authenticated(cancel, |config| async move {
+                    let body = ByteStream::read_from()
+                        .path(snapshot.path())
+                        .build()
+                        .await
+                        .map_err(io)?;
+                    let request = store
+                        .client
+                        .put_object()
+                        .bucket(&id.authority)
+                        .key(&id.key)
+                        .storage_class(StorageClass::Standard)
+                        .content_length(length as i64)
+                        .body(body);
+                    let request = match baseline {
+                        Baseline::Version(etag) => request.if_match(etag),
+                        Baseline::Missing => request.if_none_match("*"),
+                        Baseline::Unknown => unreachable!(),
+                    };
                     request
+                        .customize()
+                        .config_override(config)
                         .send()
                         .await
-                        .map_err(|e| sdk_error("index-file-put", &self.location, e, true))
-                },
+                        .map_err(|e| sdk_error("index-file-put", location, e, true))
+                }),
                 cancel,
                 &self.location,
             )

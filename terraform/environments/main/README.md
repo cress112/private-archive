@@ -2,7 +2,7 @@
 
 This configuration defines a **new** `cress-archived-data` bucket in `us-east-1`, the `private-archive-role` role, and the `private-archive-source` IAM user. No AWS resources were provisioned during implementation.
 
-On 2026-11-23 the operator requested configuration and static validation only: provisioning is deferred until the remaining implementation work is finished. No live plan/apply is part of the current work. Use the [acceptance runbook](../../../docs/AWS_ACCEPTANCE_RUNBOOK.md) after the operator provisions the infrastructure; record live acceptance separately from Docker/static validation.
+On 2026-11-23 the operator requested configuration and static validation only: provisioning is deferred until the remaining implementation work is finished. No live plan/apply is part of the current work. Use the [acceptance runbook](../../../docs/archived/AWS_ACCEPTANCE_RUNBOOK.md) after the operator provisions the infrastructure; record live acceptance separately from Docker/static validation.
 
 The bucket blocks public access, uses SSE-S3 (`AES256`), and remains in the default never-versioned state (no PutBucketVersioning request). Its only Lifecycle rule aborts incomplete multipart uploads beginning one day after initiation. The rule does not guarantee deletion at an exact hour. There are no object expiration or archive transition rules. A separate versioning resource is intentionally absent: `Suspended` is a different state from a newly created unversioned bucket. A nonempty bucket is not force-deleted.
 
@@ -30,6 +30,6 @@ Primary references: [S3 policy action mapping](https://docs.aws.amazon.com/Amazo
 
 This is the infrastructure configuration used for normal operation as well as final acceptance. Keep the bucket, IAM role, source user, and Terraform state after acceptance; remove only test objects, test index objects, and multipart uploads started by the test, and verify the bucket is empty. Do not destroy and recreate the infrastructure as test teardown. The application role continues to use the same least-privilege policy.
 
-The intended bucket name is `cress-archived-data`. If it is unavailable, stop and consult the user; do not select a fallback name or import an existing bucket automatically. Live provisioning and acceptance take place only in the final phase under the [final AWS validation plan](../../../docs/FINAL_AWS_VALIDATION_PLAN.md).
+The intended bucket name is `cress-archived-data`. If it is unavailable, stop and consult the user; do not select a fallback name or import an existing bucket automatically. Live provisioning and acceptance take place only in the final phase under the [final AWS validation plan](../../../docs/archived/FINAL_AWS_VALIDATION_PLAN.md).
 
-The operator later authorized application-level live AWS acceptance using the existing resources. Infrastructure inspection and plan/apply remain excluded by explicit instruction; only local IaC may be reviewed or corrected if application behavior fails. See [live acceptance status](../../../docs/AWS_VALIDATION.md). No infrastructure APIs were used by the acceptance driver.
+The operator later authorized application-level live AWS acceptance using the existing resources. Infrastructure inspection and plan/apply remain excluded by explicit instruction; only local IaC may be reviewed or corrected if application behavior fails. See [live acceptance status](../../../docs/archived/AWS_VALIDATION.md). No infrastructure APIs were used by the acceptance driver.

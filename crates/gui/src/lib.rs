@@ -12,7 +12,11 @@ use std::{ffi::OsString, path::PathBuf};
 pub const PAGE_SIZE: usize = 256;
 pub mod browser;
 pub mod cache;
+pub mod input;
+pub mod jobs;
+pub mod operations;
 pub mod reconcile;
+pub mod row_style;
 pub mod settings;
 
 #[derive(Debug, Clone, Parser)]
@@ -29,6 +33,12 @@ pub struct GuiArgs {
     pub index_location: Option<OsString>,
     #[arg(long, value_parser = ["standard", "archived"])]
     pub data_class: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Override copy.retry-count (additional attempts per file, default: 0)"
+    )]
+    pub retry_count: Option<u32>,
     #[arg(long, value_parser = ["Bulk", "Standard"])]
     pub restore_tier: Option<String>,
     #[arg(
@@ -86,6 +96,7 @@ impl GuiArgs {
             Overrides {
                 index_location: self.index_location.clone(),
                 data_class: self.data_class.clone(),
+                copy_retry_count: self.retry_count,
                 restore_tier: self.restore_tier.clone(),
                 ignore,
                 log_level: self.log_level.clone(),
@@ -126,33 +137,42 @@ impl RootListing {
     }
 }
 impl PreparedGui {
-    /// Factory selection lives here at the frontend boundary; the domain query
-    /// knows neither SQLite nor local/S3 file transport.
-    pub async fn open_roots(&self, control: BrowseControl) -> Result<RootListing, OperationError> {
-        let path = prepare_index_path(
+    pub(crate) fn index_path(&self) -> Result<PathBuf, OperationError> {
+        prepare_index_path(
             &self.paths.home,
             &self.settings.index_location.value,
             &self.namespace,
-        )?;
-        let index = SqliteIndex::open(path).await?;
-        let result = index
-            .browse(
-                BrowseRequest {
-                    target: BrowseTarget::Roots {
-                        ignore: self.settings.ignore.value.clone(),
-                    },
-                    projection: BrowseProjection::Exact,
-                    sort: SortSpec::default(),
-                },
-                control,
-            )
-            .await;
+        )
+    }
+    pub(crate) async fn open_index(&self) -> Result<SqliteIndex, OperationError> {
+        SqliteIndex::open(self.index_path()?).await
+    }
+    pub(crate) async fn browse_local(
+        &self,
+        request: BrowseRequest,
+        control: BrowseControl,
+    ) -> Result<Box<dyn IndexListing>, OperationError> {
+        control.check()?;
+        let index = self.open_index().await?;
+        let result = index.browse(request, control).await;
         // The listing owns its private query file, so no source connection or
         // read transaction needs to live as long as the window.
         let closed = index.close().await;
         let listing = result?;
         closed?;
-        Ok(RootListing { listing })
+        Ok(listing)
+    }
+    pub async fn open_roots(&self, control: BrowseControl) -> Result<RootListing, OperationError> {
+        let request = BrowseRequest {
+            target: BrowseTarget::Roots {
+                ignore: self.settings.ignore.value.clone(),
+            },
+            projection: BrowseProjection::Exact,
+            sort: SortSpec::default(),
+        };
+        Ok(RootListing {
+            listing: self.browse_local(request, control).await?,
+        })
     }
     pub fn index_label(&self) -> String {
         match &self.settings.index_location.value {

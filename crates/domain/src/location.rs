@@ -1,15 +1,59 @@
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
+    fmt,
     path::{Path, PathBuf},
 };
+
+/// Supported stores have distinct variants. Keep unrecognized wire values
+/// lossless when reading saved identifiers.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[serde(from = "String", into = "String")]
+pub enum RemoteScheme {
+    S3,
+    Unknown(String),
+}
+
+impl RemoteScheme {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::S3 => "s3",
+            Self::Unknown(value) => value,
+        }
+    }
+}
+
+impl From<String> for RemoteScheme {
+    fn from(value: String) -> Self {
+        if value == "s3" {
+            Self::S3
+        } else {
+            Self::Unknown(value)
+        }
+    }
+}
+
+impl From<RemoteScheme> for String {
+    fn from(scheme: RemoteScheme) -> Self {
+        match scheme {
+            RemoteScheme::S3 => "s3".into(),
+            RemoteScheme::Unknown(value) => value,
+        }
+    }
+}
+
+impl fmt::Display for RemoteScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// A remote root has an empty key. Use require_object at object-only boundaries.
 /// S3 keys are opaque UTF-8: no URL decoding or path normalization is performed.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ObjectId {
     pub namespace: String,
-    pub scheme: String,
+    pub scheme: RemoteScheme,
     pub authority: String,
     pub key: String,
 }
@@ -35,7 +79,7 @@ impl ObjectId {
         }
         Ok(Self {
             namespace: "aws".into(),
-            scheme: "s3".into(),
+            scheme: RemoteScheme::S3,
             authority: bucket.into(),
             key: key.into(),
         })

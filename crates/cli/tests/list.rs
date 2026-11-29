@@ -46,6 +46,94 @@ fn array(out: &Output) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn extension_sort_handles_empty_and_compound_extensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let names = [
+        "archive.tar.gz",
+        ".hidden",
+        "dir.jpg/child.txt",
+        "file.",
+        "multi.name.log",
+        "normal.txt",
+        "plain",
+        "plain.gz",
+        "tar.gz",
+        "名.TAR.GZ",
+    ];
+    seed(
+        &path,
+        names
+            .iter()
+            .map(|name| meta(&format!("p/{name}"), 1))
+            .collect(),
+    )
+    .await;
+    for (sort, expected) in [
+        (
+            "extension-asc",
+            [
+                ".hidden",
+                "file.",
+                "plain",
+                "名.TAR.GZ",
+                "plain.gz",
+                "multi.name.log",
+                "archive.tar.gz",
+                "tar.gz",
+                "dir.jpg/child.txt",
+                "normal.txt",
+            ],
+        ),
+        (
+            "extension-desc,name-desc",
+            [
+                "normal.txt",
+                "dir.jpg/child.txt",
+                "tar.gz",
+                "archive.tar.gz",
+                "multi.name.log",
+                "plain.gz",
+                "名.TAR.GZ",
+                "plain",
+                "file.",
+                ".hidden",
+            ],
+        ),
+    ] {
+        let out = run(
+            dir.path(),
+            path.to_str().unwrap(),
+            &[
+                "ls",
+                "s3://bucket/p/",
+                "--recursive",
+                "--sort",
+                sort,
+                "--json",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = array(&out);
+        let ordered: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                row["uri"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("s3://bucket/p/")
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ordered, expected, "{sort}");
+    }
+}
+
+#[tokio::test]
 async fn normal_detail_json_and_exact_directory_root_views() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("index.db");
@@ -363,6 +451,7 @@ fn list_help_and_invalid_arguments_are_handled_before_configuration() {
         vec!["ls", "--sort", "bogus"],
         vec!["ls", "--sort", ""],
         vec!["ls", "--sort", "size-asc,size-desc"],
+        vec!["ls", "--sort", "extension-asc,extension-desc"],
     ] {
         let out = run(dir.path(), "index.db", &args);
         assert_eq!(out.status.code(), Some(2));

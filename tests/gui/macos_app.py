@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import pathlib
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -32,6 +33,11 @@ def main():
         relocated = work / "移動した Private Archive.app"
         shutil.copytree(args.app, relocated)
         call(["codesign", "--verify", "--deep", "--strict", relocated])
+        contents = relocated / "Contents"
+        metadata = plistlib.loads((contents / "Info.plist").read_bytes())
+        bundled_icon = contents / "Resources" / metadata["CFBundleIconFile"]
+        assert bundled_icon.read_bytes() == (ROOT / "scripts/macos/PrivateArchive.icns").read_bytes()
+        results.append({"name": "production-bundled-icon", "passed": True, "file": bundled_icon.name})
         home = work / "home"; home.mkdir()
         marker = work / "credential-called"
         credential = work / "credential.sh"
@@ -83,13 +89,32 @@ def main():
                 except subprocess.TimeoutExpired:
                     if owned_pid: os.kill(owned_pid, 15)
                     process.communicate(timeout=10)
-            assert not network.seen and marker.read_text().splitlines() == ["resolved"]
+            assert not network.seen and not marker.exists()
 
             fixture_app = work / "Fixture Private Archive.app"
             call(["python3", ROOT / "scripts/package_macos.py", "--binary", args.fixture.resolve(), "--output", fixture_app])
             report = work / "fixture.json"
             actions = work / "actions.json"
-            actions.write_text(json.dumps([{"action":"wait_idle"},{"action":"select_uri","column":0,"uri":"s3://bucket","kind":"root"},{"action":"wait_idle"},{"action":"snapshot","name":"existing-index"},{"action":"settings"},{"action":"snapshot","name":"saved-config"},{"action":"cancel_settings"}]))
+            source = work / "existing-source.txt"
+            source.write_text("fixture")
+            destination = work.resolve() / "native-保存.txt"
+            actions.write_text(json.dumps([
+                {"action":"wait_idle"},
+                {"action":"select_uri","column":0,"uri":"s3://bucket","kind":"root"},
+                {"action":"wait_idle"}, {"action":"snapshot","name":"existing-index"},
+                {"action":"settings"}, {"action":"snapshot","name":"saved-config"},
+                {"action":"cancel_settings"}, {"action":"form","kind":1},
+                {"action":"form_values","source":str(source),"destination":str(destination)},
+                {"action":"pick","field":0,"mode":0}, {"action":"wait_picker"},
+                {"action":"snapshot","name":"file-panel"}, {"action":"picker_cancel"},
+                {"action":"wait_picker_done"}, {"action":"pick","field":0,"mode":1},
+                {"action":"wait_picker"}, {"action":"snapshot","name":"folder-panel"},
+                {"action":"picker_cancel"}, {"action":"wait_picker_done"},
+                {"action":"pick","field":1,"mode":2}, {"action":"wait_picker"},
+                {"action":"snapshot","name":"save-panel"},
+                {"action":"picker_cancel"}, {"action":"wait_picker_done"},
+                {"action":"snapshot","name":"picker-cancelled"}, {"action":"form_close"},
+            ]))
             process = launch(fixture_app, ["--test-report", str(report), "--test-actions", str(actions)])
             out, err = process.communicate(timeout=75)
             assert process.returncode == 0, err.decode()
@@ -98,11 +123,20 @@ def main():
             assert state["window_visible"] and len(state["columns"]) == 2
             assert state["columns"][1]["rows"][0]["name"] == "folder"
             saved = next(s for s in states if s["name"] == "saved-config")
-            assert state["index"] == str(work / "index.db") and saved["settings"][4]["origin"] == "config-file"
+            assert state["index"] == str(work / "index.db") and next(row for row in saved["settings"] if row["key"] == "logging.level")["origin"] == "config-file"
             save_png(report.with_name("fixture-existing-index.ppm"), args.screenshots / "fixture-app.png")
             results.append({"name": "fixture-launchservices-shared-index", "passed": True, "state": state})
-            assert not network.seen and marker.read_text().splitlines() == ["resolved", "resolved"]
-    args.report.write_text(json.dumps({"cases": results, "passed": len(results), "network_requests": 0, "wrapper_credential_process_calls": 2, "application_credential_process_calls": 0, "real_aws_requests": 0}, ensure_ascii=False, indent=2) + "\n")
+            by_name = {entry["name"]: entry for entry in states}
+            assert all(by_name[name]["picker_visible"] for name in ["file-panel", "folder-panel", "save-panel"])
+            assert "picker-cancelled" in by_name, (list(by_name), (work / "app.stderr").read_text())
+            cancelled = by_name["picker-cancelled"]
+            assert not cancelled["picker_busy"] and not cancelled["picker_visible"]
+            assert cancelled["form"]["source"] == str(source)
+            assert cancelled["form"]["destination"] == str(destination)
+            assert not destination.exists()
+            results.append({"name": "fixture-native-path-dialogs", "passed": True, "modes": ["file", "folder", "save"], "retained_input_on_cancel": True})
+            assert not network.seen and not marker.exists()
+    args.report.write_text(json.dumps({"cases": results, "passed": len(results), "network_requests": 0, "wrapper_credential_process_calls": 0, "application_credential_process_calls": 0, "real_aws_requests": 0}, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps({"passed": len(results), "network_requests": 0}))
 
 

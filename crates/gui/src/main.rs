@@ -2,7 +2,7 @@ use archive_domain::ObjectId;
 use archive_index::{BrowseControl, IndexEntryKind, SortSpec, SortTerm};
 use archive_sync::CancelContext;
 use clap::Parser;
-use private_archive_gui::{GuiArgs, cache::RowCache};
+use private_archive_gui::{GuiArgs, cache::RowCache, jobs::Jobs};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -11,32 +11,39 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 use tokio::sync::mpsc;
 slint::include_modules!();
+mod clipboard;
+mod operation_ui;
+mod picker;
+mod selection_ui;
 mod ui_model;
 #[cfg(feature = "test-fixtures")]
 mod ui_test;
 mod ui_worker;
 
-const SORTS: [SortTerm; 6] = [
+const SORTS: [SortTerm; 8] = [
     SortTerm::NameAsc,
     SortTerm::NameDesc,
     SortTerm::SizeAsc,
     SortTerm::SizeDesc,
     SortTerm::UriAsc,
     SortTerm::UriDesc,
+    SortTerm::ExtensionAsc,
+    SortTerm::ExtensionDesc,
 ];
 #[derive(Default)]
 struct Shared {
     wake: tokio::sync::Notify,
     generation: AtomicU64,
-    operation_id: AtomicU64,
     closing: AtomicBool,
     browse: Mutex<Option<BrowseControl>>,
-    operation: Mutex<Option<CancelContext>>,
-    shutdown_deadline: Mutex<Option<tokio::time::Instant>>,
+    directory_size: Mutex<Option<BrowseControl>>,
+    jobs: Jobs,
+    reconcile_cancel: Mutex<Option<CancelContext>>,
+    reconcile_update_pending: AtomicBool,
+    jobs_update_pending: AtomicBool,
 }
 impl Shared {
     fn advance(&self) -> u64 {
@@ -46,7 +53,7 @@ impl Shared {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
     fn cancel(&self) {
-        if let Some(cancel) = self.operation.lock().unwrap().as_ref() {
+        if let Some(cancel) = self.reconcile_cancel.lock().unwrap().as_ref() {
             cancel.cancel();
         }
     }
@@ -54,15 +61,11 @@ impl Shared {
         if self.closing.swap(true, Ordering::AcqRel) {
             return None;
         }
-        let cancel = self.operation.lock().unwrap().clone();
-        if let Some(cancel) = &cancel {
-            cancel.cancel();
+        self.cancel();
+        if let Some(control) = self.directory_size.lock().unwrap().take() {
+            control.cancel();
         }
-        let deadline = cancel
-            .as_ref()
-            .map(CancelContext::cleanup_deadline)
-            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(50));
-        *self.shutdown_deadline.lock().unwrap() = Some(deadline);
+        let deadline = self.jobs.close();
         self.advance();
         self.wake.notify_one();
         Some(deadline)
@@ -70,6 +73,7 @@ impl Shared {
 }
 enum Command {
     Select(u64, usize, ObjectId, IndexEntryKind),
+    Navigate(u64, ui_model::CursorMove, bool),
     Top(u64),
     Reload(u64),
     Sort(u64, SortSpec),
@@ -78,11 +82,16 @@ enum Command {
     Settings,
     CreateSettings,
     SaveSettings(Vec<(archive_config::ConfigKey, Option<String>)>),
+    FormSettings(i32),
+    Submit(operation_ui::Submission),
+    JobPage(u64, u64, u64),
 }
 struct UiState {
     cache: Rc<RefCell<RowCache>>,
     models: RefCell<Vec<Rc<ui_model::PagedModel>>>,
     sorts: RefCell<Vec<SortTerm>>,
+    actions: operation_ui::State,
+    selection: RefCell<selection_ui::State>,
 }
 fn main() {
     match run(GuiArgs::parse()) {
@@ -122,9 +131,13 @@ fn run(args: GuiArgs) -> Result<u8, Box<dyn std::error::Error>> {
         cache: Rc::new(RefCell::new(RowCache::default())),
         models: RefCell::new(vec![]),
         sorts: RefCell::new(vec![SortTerm::UriAsc]),
+        actions: operation_ui::State::default(),
+        selection: RefCell::new(selection_ui::State::default()),
     });
     // Store UI-only state on the UI thread; worker messages only carry plain data.
     UI_STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+    operation_ui::install(&ui, &sender, &shared, &state);
+    selection_ui::install(&ui, &sender, &state);
     let weak = ui.as_weak();
     let tx = sender.clone();
     let s = shared.clone();
@@ -160,8 +173,31 @@ fn run(args: GuiArgs) -> Result<u8, Box<dyn std::error::Error>> {
     let weak = ui.as_weak();
     let tx = sender.clone();
     let s = shared.clone();
+    ui.on_move_cursor(move |direction| {
+        if let Some(ui) = weak.upgrade()
+            && !ui.get_loading()
+        {
+            let columns = ui.get_columns();
+            let Some(cursor) = ui_model::cursor_move(&columns, direction) else {
+                return;
+            };
+            let keep_rows = cursor.keeps_rows(&columns);
+            let g = if keep_rows {
+                s.generation.load(Ordering::Acquire)
+            } else {
+                s.advance()
+            };
+            ui.set_loading(true);
+            enqueue(&ui, &tx, &s, Command::Navigate(g, cursor, keep_rows));
+        }
+    });
+    let weak = ui.as_weak();
+    let tx = sender.clone();
+    let s = shared.clone();
+    let st = state.clone();
     ui.on_reload(move || {
         if let Some(ui) = weak.upgrade() {
+            operation_ui::clear_marks(&ui, &st);
             let g = s.advance();
             ui.set_loading(true);
             enqueue(&ui, &tx, &s, Command::Reload(g));
@@ -184,12 +220,12 @@ fn run(args: GuiArgs) -> Result<u8, Box<dyn std::error::Error>> {
         if let Some(ui) = weak.upgrade()
             && !ui.get_reconciling()
         {
-            *s.operation.lock().unwrap() = Some(CancelContext::new());
+            *s.reconcile_cancel.lock().unwrap() = Some(CancelContext::new());
             ui.set_reconciling(true);
             ui.set_error_message("".into());
             ui.set_status("再照合開始…".into());
             if !enqueue(&ui, &tx, &s, Command::Reconcile(ui.get_depth().to_string())) {
-                s.operation.lock().unwrap().take();
+                s.reconcile_cancel.lock().unwrap().take();
                 ui.set_reconciling(false);
             }
         }
@@ -320,11 +356,12 @@ fn run(args: GuiArgs) -> Result<u8, Box<dyn std::error::Error>> {
     ui.on_add_sort(move || {
         if let Some(ui) = weak.upgrade() {
             let mut rows: Vec<_> = ui.get_sorts().iter().collect();
-            if rows.len() < 3 {
-                let choice = [0, 2, 4]
-                    .into_iter()
-                    .find(|c| !rows.iter().any(|r| r.choice / 2 == c / 2))
-                    .unwrap_or(0);
+            let next = (0..SORTS.len() as i32)
+                .step_by(2)
+                .find(|c| !rows.iter().any(|r| r.choice / 2 == c / 2));
+            if rows.len() < SORTS.len() / 2
+                && let Some(choice) = next
+            {
                 rows.push(SortData { choice });
                 ui.set_sorts(ModelRc::new(VecModel::from(rows)));
             }
@@ -384,7 +421,8 @@ fn run(args: GuiArgs) -> Result<u8, Box<dyn std::error::Error>> {
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => runtime.block_on(ui_worker::run(args, weak, receiver, tx, s, ex)),
+                Ok(runtime) => tokio::task::LocalSet::new()
+                    .block_on(&runtime, ui_worker::run(args, weak, receiver, tx, s, ex)),
                 Err(e) => {
                     eprintln!("GUI runtime: {e}");
                     ex.store(1, Ordering::Release);
@@ -399,7 +437,7 @@ fn run(args: GuiArgs) -> Result<u8, Box<dyn std::error::Error>> {
     ui_test::start(&ui, test_args);
     let event_result = ui.run();
     shared.begin_close();
-    let deadline = shared.shutdown_deadline.lock().unwrap().unwrap();
+    let deadline = shared.jobs.close();
     let _ =
         completion.recv_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
     if thread.is_finished() {
@@ -414,16 +452,15 @@ fn run(args: GuiArgs) -> Result<u8, Box<dyn std::error::Error>> {
 mod shutdown_tests {
     use super::*;
     #[test]
-    fn close_reuses_the_first_cancel_deadline_even_after_worker_completion() {
+    fn close_is_idempotent_and_cancels_a_queued_reconcile() {
         let shared = Shared::default();
         let cancel = CancelContext::new();
-        cancel.cancel();
-        let expected = cancel.cleanup_deadline();
-        *shared.operation.lock().unwrap() = Some(cancel);
-        assert_eq!(shared.begin_close(), Some(expected));
-        shared.operation.lock().unwrap().take();
+        *shared.reconcile_cancel.lock().unwrap() = Some(cancel.clone());
+        let deadline = shared.begin_close().unwrap();
+        assert!(cancel.is_cancelled());
+        shared.reconcile_cancel.lock().unwrap().take();
         assert!(shared.begin_close().is_none());
-        assert_eq!(*shared.shutdown_deadline.lock().unwrap(), Some(expected));
+        assert_eq!(shared.jobs.close(), deadline);
     }
 }
 fn set_sort_rows(ui: &AppWindow, terms: &[SortTerm]) {

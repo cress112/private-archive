@@ -1,6 +1,6 @@
 # 移植性の検証方針と確認結果
 
-2026-11-20。要件の正本は [全体要件](archived/REQUIREMENTS.md)。P2-11・P3-02・P3-10で製品の検証結果を追記する。初回は検証基盤を確認した。2026-11-22の製品CLI実行結果は下記P2-11の節を参照。2026-11-23には現在Macの実.app起動とLinux ARM64 GUIも実行・描画・基本操作を確認した。
+2026-11-20。要件の正本は [全体要件](REQUIREMENTS.md)。P2-11・P3-02・P3-10で製品の検証結果を追記する。初回は検証基盤を確認した。2026-11-22の製品CLI実行結果は下記P2-11の節を参照。2026-11-23には現在Macの実.app起動とLinux ARM64 GUIも実行・描画・基本操作を確認した。
 
 ## 合意した受入範囲
 
@@ -51,13 +51,13 @@ GUI/Slint/.appの判定はPhase 3で行う。CLIの調査結果をGUIの実行�
 
 ## 現在MacのPhase 2 CLI（2026-11-22）
 
-x86_64 macOS 12.7.6で、通常版とfixture版をビルドした。最終workspace試験はkeyset・後始末回帰テストとDocker専用3件を含む126件すべて成功、ignored 0件。通常版のhelp・共有設定参照・空のローカル一覧はAWS認証なしで動き、fixture専用引数は終了2で拒否した。小容量の3方向コピー・DBのlocal/S3往復・外部変更・削除・破損時の明示的な新規保存先選択は[運用試験結果](validation/p2-workflow-mac.json)を参照。
+x86_64 macOS 12.7.6で、通常版とfixture版をビルドした。最終workspace試験はkeyset・後始末回帰テストとDocker専用3件を含む126件すべて成功、ignored 0件。通常版のhelp・共有設定参照・空のローカル一覧はAWS認証なしで動き、fixture専用引数は終了2で拒否した。小容量の3方向コピー・DBのlocal/S3往復・外部変更・削除・破損時の明示的な新規保存先選択は[運用試験結果](../validation/p2-workflow-mac.json)を参照。
 
 `otool -L`で通常版が参照する共有ライブラリはSecurity.framework・CoreFoundation.framework・libiconv.2.dylib・libSystem.B.dylibのみだった。追加のSQLite/TLS共有ライブラリとAWS CLIを実行時依存にしていない。最終配置用通常版はtarget/p2-bin/private-archive、fixture版はtarget/p2-fixtures/private-archiveへ分け、最終検証後、target/bin・target/fixturesも更新した。以前の実行ファイルはtarget/previous-bin・target/previous-fixturesへ控えた。
 
 ## P2-11: Linux ARM64製品CLIと設定/DB移行（2026-11-22、完了）
 
-Rust 1.99.1のamd64 Dockerからaarch64-unknown-linux-gnuへクロスコンパイルし、ELF64のmachine=183を検査した。ビルド用Dockerfile/手順は[runner](../tests/portability/README.md)を参照。完成したfixture版CLIをDockerのlinux/arm64環境で実行し、Linux aarch64を確認した。[実行結果](validation/p2-portability.json)の5項目が成功した。
+Rust 1.99.1のamd64 Dockerからaarch64-unknown-linux-gnuへクロスコンパイルし、ELF64のmachine=183を検査した。ビルド用Dockerfile/手順は[runner](test-recipes/PORTABILITY.md)を参照。完成したfixture版CLIをDockerのlinux/arm64環境で実行し、Linux aarch64を確認した。[実行結果](../validation/p2-portability.json)の5項目が成功した。
 
 - Macで作った設定/通常DBをARM側で開き、相対保存先・共有設定編集・隠し名を含む一覧を確認した。
 - ARMからlocal→S3・S3→S3・S3→localの小容量cp、内容照合、再照合を実行した。接続先は既存SeaweedFSのloopbackで、ホストのAWS認証は渡していない。
@@ -65,7 +65,7 @@ Rust 1.99.1のamd64 Dockerからaarch64-unknown-linux-gnuへクロスコンパ�
 - 外部追加/削除は明示再照合で反映し、ARMのrmで最後の記録とルートが消えた。破損DBを保持し、新しい保存先を明示して再照合する経路も確認した。テスト用prefixは終了時に空へ戻した。
 - ARM版のlddはlibgcc_s.so.1・libm.so.6・libc.so.6・ld-linux-aarch64.so.1だけだった。追加のSQLite/TLS共有ライブラリとAWS CLIを要求しない。
 
-さらにnetwork=noneの別ARMコンテナ内でloopback模擬HTTPを立て、同じARM版CLIのarchive→restore受付→明示reconcile→取得→rmを確認した。[結果](validation/p2-workflow-restore-arm64.json)。外部のテスト側だけで復元完了状態を変化させ、製品の自動ポーリングは0回。実AWSリクエストは0回。
+さらにnetwork=noneの別ARMコンテナ内でloopback模擬HTTPを立て、同じARM版CLIのarchive→restore受付→明示reconcile→取得→rmを確認した。[結果](../validation/p2-workflow-restore-arm64.json)。外部のテスト側だけで復元完了状態を変化させ、製品の自動ポーリングは0回。実AWSリクエストは0回。
 
 本結果はエミュレーションによる基本機能の確認で、ARM実機性能やGUI/.appの実行結果ではない。ARM macOSは前節の公式資料/固定依存版調査の範囲とする。
 
@@ -79,7 +79,7 @@ ARM Macは実機を使用せず、公式資料とCargo.lockで固定した依存
 
 ## P3-10: Linux ARM64の製品GUI（2026-11-23、完了）
 
-Debian bookworm/XvfbのARM64環境でSlint 1.19.0/Winit/softwareのGUIを実行し、ELF machine=183、`Linux aarch64`、可視ウィンドウの描画を確認した。[実行結果](validation/p3-gui-arm64.json)・[画面](validation/p3-arm-file.png)。コンパイル成功だけで実行済みとしていない。
+Debian bookworm/XvfbのARM64環境でSlint 1.19.0/Winit/softwareのGUIを実行し、ELF machine=183、`Linux aarch64`、可視ウィンドウの描画を確認した。[実行結果](../validation/p3-gui-arm64.json)・[画面](../validation/p3-arm-file.png)。コンパイル成功だけで実行済みとしていない。
 
 Mac CLIの通常DB・同じ相対パス設定をARM GUIで開き、階層/詳細・ソート・設定保存を確認した。Mac CLIからの外部追加→ARM GUIの明示再照合、共有DBから削除→GUIの明示再読込→最後のbucket消滅も成功。Linuxで保存したlogging.levelはMac CLIで参照できた。lddにSQLite/TLSの追加共有ライブラリはなく、GUI用のOSウィンドウ/フォントライブラリをruntimeに含めた。
 

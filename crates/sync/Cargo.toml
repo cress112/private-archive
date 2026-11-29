@@ -9,6 +9,7 @@ name = "archive_sync"
 [dependencies]
 archive-domain.workspace = true
 archive-index.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 ignore.workspace = true
 tokio.workspace = true
 serde.workspace = true

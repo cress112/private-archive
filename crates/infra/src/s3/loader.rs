@@ -21,17 +21,19 @@ impl Loader for S3Loader {
         Box::pin(async move {
             let id = self.store.id(location, true)?;
             let output = read_request(
-                async {
+                self.store.authenticated(cancel, |config| async move {
                     self.store
                         .client
                         .head_object()
                         .bucket(&id.authority)
                         .key(&id.key)
                         .checksum_mode(ChecksumMode::Enabled)
+                        .customize()
+                        .config_override(config)
                         .send()
                         .await
                         .map_err(|e| sdk_error("s3-head", location, e, false))
-                },
+                }),
                 cancel,
             )
             .await?;
@@ -47,17 +49,19 @@ impl Loader for S3Loader {
         Box::pin(async move {
             let id = self.store.id(location, true)?;
             let output = read_request(
-                async {
+                self.store.authenticated(cancel, |config| async move {
                     self.store
                         .client
                         .get_object()
                         .bucket(&id.authority)
                         .key(&id.key)
                         .checksum_mode(ChecksumMode::Enabled)
+                        .customize()
+                        .config_override(config)
                         .send()
                         .await
                         .map_err(|e| sdk_error("s3-get", location, e, false))
-                },
+                }),
                 cancel,
             )
             .await?;
@@ -183,20 +187,24 @@ impl S3Cursor {
                 return Ok(None);
             }
             let id = self.store.id(&self.selection.root, false)?;
+            let cursor = &*self;
             let output = read_request(
-                async {
-                    self.store
+                self.store.authenticated(cancel, |config| async move {
+                    cursor
+                        .store
                         .client
                         .list_objects_v2()
                         .bucket(&id.authority)
                         .prefix(&id.key)
                         .max_keys(1000)
                         .optional_object_attributes(OptionalObjectAttributes::RestoreStatus)
-                        .set_continuation_token(self.continuation.clone())
+                        .set_continuation_token(cursor.continuation.clone())
+                        .customize()
+                        .config_override(config)
                         .send()
                         .await
-                        .map_err(|e| sdk_error("s3-list", &self.selection.root, e, false))
-                },
+                        .map_err(|e| sdk_error("s3-list", &cursor.selection.root, e, false))
+                }),
                 cancel,
             )
             .await?;
@@ -281,6 +289,8 @@ impl AsyncRead for IdleReader {
                 "S3 body made no progress for 120 seconds",
             )));
         }
-        result
+        result.map(|read| {
+            read.map_err(|error| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, error))
+        })
     }
 }

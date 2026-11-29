@@ -279,6 +279,7 @@ fn request(source: Location, destination: Location, recursive: bool, cwd: &Path)
         destination,
         cwd: cwd.into(),
         ignore: vec![],
+        retry_count: 0,
     }
 }
 
@@ -446,14 +447,14 @@ async fn index_init_or_write_failure_warns_once_and_all_copies_still_complete() 
     }
 }
 #[tokio::test]
-async fn first_transfer_failure_or_output_failure_stops_new_files_and_keeps_successes() {
+async fn overlapping_copy_stops_on_transfer_or_output_failure_and_keeps_successes() {
     let temp = tempfile::tempdir().unwrap();
     for output_failure in [false, true] {
         let store = MemoryStore {
             fail_save: if output_failure {
                 None
             } else {
-                Some("dest/b".into())
+                Some("src/nested/b".into())
             },
             ..Default::default()
         };
@@ -471,16 +472,16 @@ async fn first_transfer_failure_or_output_failure_stops_new_files_and_keeps_succ
         let result = store
             .engine(Ok(&db))
             .copy(
-                &request(remote("src"), remote("dest"), true, temp.path()),
+                &request(remote("src"), remote("src/nested"), true, temp.path()),
                 &mut plan,
                 &observer,
                 &CancelContext::new(),
             )
             .await;
         assert!(result.is_err());
-        assert!(store.objects.lock().unwrap().contains_key("dest/a"));
-        assert!(!store.objects.lock().unwrap().contains_key("dest/c"));
-        let Location::Remote(id) = remote("dest/a") else {
+        assert!(store.objects.lock().unwrap().contains_key("src/nested/a"));
+        assert!(!store.objects.lock().unwrap().contains_key("src/nested/c"));
+        let Location::Remote(id) = remote("src/nested/a") else {
             panic!()
         };
         assert!(db.get(&id).await.unwrap().is_some());
@@ -630,6 +631,7 @@ async fn confirmed_success_is_output_and_indexed_before_cancellation_stops_next_
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("a"), b"body").unwrap();
     std::fs::write(source.join("b"), b"body").unwrap();
+    std::fs::write(source.join("c"), b"body").unwrap();
     let observer = Observer::default();
     let mut plan = DiskPlan::new().await.unwrap();
     let result = store
@@ -651,7 +653,7 @@ async fn confirmed_success_is_output_and_indexed_before_cancellation_stops_next_
         id.clone()
     };
     assert!(db.get(&id).await.unwrap().is_some());
-    assert_eq!(store.body_calls().len(), 1);
+    assert!((1..=2).contains(&store.body_calls().len()));
 }
 
 struct LateConfirmedCopy {

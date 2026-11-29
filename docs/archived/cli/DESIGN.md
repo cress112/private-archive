@@ -56,7 +56,7 @@ CLIは`--config`、`--index-location`、`--ignore`、`--restore-tier`、`cp --da
 
 P1-11では出力を所有dup fdとnonblocking AsyncFdへ接続し、1行16KiB以下・停止後の付属処理予算を共有する。最初のCtrl+Cをコアへ通知し、2回目は終了130とする。停止原因が取消なら応答不明でも130、先行する要求操作失敗なら1を保持し、確認済みの全体成功は0。test-fixtures featureだけが専用config/index・dummy認証・loopback endpointを許可する。
 
-外部認証ラッパーはP1-13でユーザ確認済みの20240810_shell-scriptsへ配置した。[導入手順](../../CLI_SETUP.md)・[Phase 1最終検証](../../PHASE1_VALIDATION.md)を参照。全CLIの終了コードと追加ログ要件は上記で確定し、ls以外のJSON出力は今回追加しない。移植性検証は現在Mac実動作・Docker Linux ARM64でのARM版基本動作・ARM macOSの互換性調査とする。
+外部認証ラッパーはP1-13でユーザ確認済みの20240810_shell-scriptsへ配置した。[導入手順](../../CLI_SETUP.md)・[Phase 1最終検証](../PHASE1_VALIDATION.md)を参照。全CLIの終了コードと追加ログ要件は上記で確定し、ls以外のJSON出力は今回追加しない。移植性検証は現在Mac実動作・Docker Linux ARM64でのARM版基本動作・ARM macOSの互換性調査とする。
 
 ## ソートの設計境界（2026-11-22、D-09a〜c確定）
 
@@ -69,11 +69,11 @@ SortSpecは左から優先するenum列とし、NameAsc/NameDesc/SizeAsc/SizeDes
 
 configのConfigKey/ConfigValue/Changeとinit/apply_changesをcfgへ接続し、読み取りは有効値/出所、getはTOMLの単一値表記を返す。保存はblocking workerで行い、SDK/インデックスの初期化経路へ入らない。logging.levelと--log-levelの優先順位を共有し、ConsoleにレベルとTTY判定を渡す。新しいPreparationErrorで設定I/Oは1、不正入力は2へ分けた。
 
-検証結果とP2-09へ残る共通契約は[Phase 2検証記録](../../PHASE2_VALIDATION.md)を参照する。
+検証結果とP2-09へ残る共通契約は[Phase 2検証記録](../PHASE2_VALIDATION.md)を参照する。
 
 ## P2-04の一覧実装（2026-11-22）
 
-lsはIndexBrowseを呼び、S3の保存先でもinfraのindex_working_pathによるローカルコピーだけを開く。SDK/認証経路を開始しない。基本10項目を表示行へ変換し、JSONは要素単位で出力する。変換失敗時も可能な範囲で配列を閉じ、非ゼロ終了で部分結果を示す。構文・実装/検証状態は[導入手順](../../CLI_SETUP.md)と[Phase 2検証](../../PHASE2_VALIDATION.md)を参照する。
+lsはIndexBrowseを呼び、S3の保存先でもinfraのindex_working_pathによるローカルコピーだけを開く。SDK/認証経路を開始しない。基本10項目を表示行へ変換し、JSONは要素単位で出力する。変換失敗時も可能な範囲で配列を閉じ、非ゼロ終了で部分結果を示す。構文・実装/検証状態は[導入手順](../../CLI_SETUP.md)と[Phase 2検証](../PHASE2_VALIDATION.md)を参照する。
 
 ## P2-05/06の再照合と保存先接続（2026-11-22）
 

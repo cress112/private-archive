@@ -26,7 +26,7 @@ pub struct Selection {
     pub ignore_base: Location,
 }
 
-fn prefix(key: &str) -> String {
+pub(crate) fn prefix(key: &str) -> String {
     if key.is_empty() {
         String::new()
     } else if key.ends_with('/') {
@@ -311,6 +311,19 @@ impl CopyLayout {
 
     pub fn source_filter(&self) -> &IgnoreFilter {
         &self.source_filter
+    }
+
+    pub(crate) fn overlapping_s3_prefixes(&self) -> bool {
+        let (Location::Remote(source), Location::Remote(destination)) =
+            (&self.source.root, &self.destination)
+        else {
+            return false;
+        };
+        let destination_prefix = prefix(&destination.key);
+        source.namespace == destination.namespace
+            && source.authority == destination.authority
+            && (source.key.starts_with(&destination_prefix)
+                || destination_prefix.starts_with(&source.key))
     }
 
     fn destination_for(&self, source: &Location) -> Result<Location, OperationError> {

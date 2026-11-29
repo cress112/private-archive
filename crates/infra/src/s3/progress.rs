@@ -13,18 +13,22 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
-pub(super) fn upload_timeouts() -> aws_sdk_s3::config::Builder {
-    aws_sdk_s3::config::Builder::new()
-        .timeout_config(timeouts().to_builder().disable_read_timeout().build())
+pub(super) fn upload_timeouts(config: aws_sdk_s3::config::Builder) -> aws_sdk_s3::config::Builder {
+    config.timeout_config(timeouts().to_builder().disable_read_timeout().build())
 }
 
-pub(super) fn body(bytes: Bytes) -> (ByteStream, watch::Receiver<Instant>) {
+pub(super) fn body(
+    bytes: Bytes,
+    transfer: Option<archive_sync::CancelContext>,
+) -> (ByteStream, watch::Receiver<Instant>) {
     let (progress, receiver) = watch::channel(Instant::now());
     let body = ByteStream::from(bytes).map(move |inner| {
         SdkBody::from_body_1_x(ProgressBody {
             inner,
             pending: Bytes::new(),
             progress: progress.clone(),
+            transfer: transfer.clone(),
+            sent: 0,
         })
     });
     (body, receiver)
@@ -34,6 +38,8 @@ struct ProgressBody {
     inner: SdkBody,
     pending: Bytes,
     progress: watch::Sender<Instant>,
+    transfer: Option<archive_sync::CancelContext>,
+    sent: u64,
 }
 impl Body for ProgressBody {
     type Data = Bytes;
@@ -47,6 +53,10 @@ impl Body for ProgressBody {
             if !this.pending.is_empty() {
                 let data = this.pending.split_to(this.pending.len().min(16 * 1024));
                 this.progress.send_replace(Instant::now());
+                if let Some(transfer) = &this.transfer {
+                    this.sent += data.len() as u64;
+                    transfer.sent_bytes(this.sent);
+                }
                 return Poll::Ready(Some(Ok(Frame::data(data))));
             }
             match Pin::new(&mut this.inner).poll_frame(cx) {
@@ -97,7 +107,7 @@ async fn request_with_idle<T>(
                 closed = changed.is_err();
                 timer.as_mut().reset(*progress.borrow_and_update() + idle);
             },
-            _ = &mut timer => return Err(super::upload::unknown(destination, "s3-upload", "HTTP body or response made no progress for 120 seconds")),
+            _ = &mut timer => return Err(super::upload::unknown(destination, "s3-upload", "HTTP body or response made no progress for 120 seconds").retryable()),
         }
     }
 }
@@ -137,7 +147,7 @@ mod tests {
         use std::future::poll_fn;
         let data = Bytes::from(vec![0x5a; 1024 * 1024]);
         let pointer = data.as_ptr();
-        let (stream, _) = body(data);
+        let (stream, _) = body(data, None);
         let mut stream = stream.into_inner();
         assert_eq!(stream.size_hint().exact(), Some(1024 * 1024));
         let frame = poll_fn(|cx| Pin::new(&mut stream).poll_frame(cx))

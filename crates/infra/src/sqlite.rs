@@ -237,7 +237,7 @@ impl SqliteIndex {
 fn get(db: &Connection, id: &ObjectId) -> Result<Option<ObjectMetadata>, OperationError> {
     db.query_row(
         "SELECT * FROM objects WHERE namespace=?1 AND scheme=?2 AND authority=?3 AND object_key=?4",
-        params![id.namespace, id.scheme, id.authority, id.key.as_bytes()],
+        params![id.namespace, id.scheme.as_str(), id.authority, id.key.as_bytes()],
         codec::row,
     )
     .optional()
@@ -255,7 +255,7 @@ fn validate_record(meta: &ObjectMetadata) -> Result<(), OperationError> {
     };
     if id.key.is_empty()
         || id.namespace.len() > 4096
-        || id.scheme.len() > 4096
+        || id.scheme.as_str().len() > 4096
         || id.authority.len() > 4096
     {
         return Err(error("index-record", "invalid object identity"));
@@ -303,7 +303,7 @@ fn apply(db: &Connection, patch: MetadataPatch) -> Result<(), OperationError> {
         [],
     )
     .map_err(sql_error)?;
-    db.execute("INSERT INTO objects VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,(SELECT revision FROM metadata WHERE singleton=1)) ON CONFLICT(namespace,scheme,authority,object_key) DO UPDATE SET size_bytes=excluded.size_bytes,data_class=excluded.data_class,restore_state=excluded.restore_state,restore_expiry_seconds=excluded.restore_expiry_seconds,original_mtime_seconds=excluded.original_mtime_seconds,original_mtime_nanos=excluded.original_mtime_nanos,original_creation_seconds=excluded.original_creation_seconds,original_creation_nanos=excluded.original_creation_nanos,unix_mode=excluded.unix_mode,queried_seconds=excluded.queried_seconds,queried_nanos=excluded.queried_nanos,store_modified_seconds=excluded.store_modified_seconds,version_token=excluded.version_token,checksum_algorithm=excluded.checksum_algorithm,checksum_type=excluded.checksum_type,checksum_value=excluded.checksum_value,revision=excluded.revision",params![id.namespace,id.scheme,id.authority,id.key.as_bytes(),size,class,restore,expiry,mtime,mtime_ns,creation,creation_ns,meta.unix_mode,queried,queried_ns,modified,meta.version_token,algorithm,scope,value]).map_err(sql_error)?;
+    db.execute("INSERT INTO objects VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,(SELECT revision FROM metadata WHERE singleton=1)) ON CONFLICT(namespace,scheme,authority,object_key) DO UPDATE SET size_bytes=excluded.size_bytes,data_class=excluded.data_class,restore_state=excluded.restore_state,restore_expiry_seconds=excluded.restore_expiry_seconds,original_mtime_seconds=excluded.original_mtime_seconds,original_mtime_nanos=excluded.original_mtime_nanos,original_creation_seconds=excluded.original_creation_seconds,original_creation_nanos=excluded.original_creation_nanos,unix_mode=excluded.unix_mode,queried_seconds=excluded.queried_seconds,queried_nanos=excluded.queried_nanos,store_modified_seconds=excluded.store_modified_seconds,version_token=excluded.version_token,checksum_algorithm=excluded.checksum_algorithm,checksum_type=excluded.checksum_type,checksum_value=excluded.checksum_value,revision=excluded.revision",params![id.namespace,id.scheme.as_str(),id.authority,id.key.as_bytes(),size,class,restore,expiry,mtime,mtime_ns,creation,creation_ns,meta.unix_mode,queried,queried_ns,modified,meta.version_token,algorithm,scope,value]).map_err(sql_error)?;
     Ok(())
 }
 fn selection(scope: &IndexScope) -> Result<(Selection, IgnoreFilter), OperationError> {
@@ -436,7 +436,7 @@ fn page(
         String::from("SELECT * FROM objects WHERE namespace=?1 AND scheme=?2 AND authority=?3");
     let mut values = vec![
         Value::Text(root.namespace.clone()),
-        Value::Text(root.scheme.clone()),
+        Value::Text(root.scheme.as_str().to_owned()),
         Value::Text(root.authority.clone()),
     ];
     if scope.recursive {
@@ -532,14 +532,14 @@ impl IndexRead for SqliteIndex {
                 )
                 .map_err(sql_error)?;
             let (a, b, c) = match &start {
-                Some((a, b, c)) => (Some(a), Some(b), Some(c)),
+                Some((a, b, c)) => (Some(a), Some(b.as_str()), Some(c)),
                 None => (None, None, None),
             };
             let rows = statement
                 .query_map(params![a, b, c, limit as i64], |r| {
                     Ok(ObjectId {
                         namespace: r.get(0)?,
-                        scheme: r.get(1)?,
+                        scheme: r.get::<_, String>(1)?.into(),
                         authority: r.get(2)?,
                         key: String::new(),
                     })
@@ -550,7 +550,7 @@ impl IndexRead for SqliteIndex {
             let mut limited = false;
             for row in rows {
                 let id = row.map_err(sql_error)?;
-                let length = id.namespace.len() + id.scheme.len() + id.authority.len();
+                let length = id.namespace.len() + id.scheme.as_str().len() + id.authority.len();
                 if bytes + length > MAX_PAGE_BYTES {
                     limited = true;
                     break;
@@ -586,7 +586,7 @@ impl IndexWrite for SqliteIndex {
             let tx = w.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sql_error)?;
             let removed = tx.execute(
                 "DELETE FROM objects WHERE namespace=?1 AND scheme=?2 AND authority=?3 AND object_key=?4",
-                params![id.namespace,id.scheme,id.authority,id.key.as_bytes()]
+                params![id.namespace,id.scheme.as_str(),id.authority,id.key.as_bytes()]
             ).map_err(sql_error)?;
             if removed > 0 { tx.execute("UPDATE metadata SET revision=revision+1 WHERE singleton=1",[]).map_err(sql_error)?; }
             tx.commit().map_err(sql_error)
@@ -704,7 +704,7 @@ impl Reconcile for ReconcileSession {
                             "DELETE FROM objects
                              WHERE namespace=?1 AND scheme=?2 AND authority=?3 AND object_key=?4
                              AND revision<=?5 AND NOT EXISTS(SELECT 1 FROM seen WHERE object_key=?4)",
-                            params![id.namespace,id.scheme,id.authority,id.key.as_bytes(),start_revision]
+                            params![id.namespace,id.scheme.as_str(),id.authority,id.key.as_bytes(),start_revision]
                         ).map_err(sql_error)? as u64;
                     }
                     if page_deleted > 0 {

@@ -60,7 +60,7 @@ fn key(meta: &ObjectMetadata) -> Key {
     };
     (
         id.namespace.clone(),
-        id.scheme.clone(),
+        id.scheme.as_str().to_owned(),
         id.authority.clone(),
         id.key.as_bytes().to_vec(),
     )

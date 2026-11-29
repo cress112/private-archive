@@ -22,7 +22,8 @@ fn configuration_lifecycle_and_effective_origins() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.lines().count(), 5);
+    assert_eq!(stdout.lines().count(), 6);
+    assert!(stdout.contains("copy.retry-count = 0 (built-in)"));
     assert!(stdout.contains("logging.level = \"info\" (built-in)"));
     assert!(!root.join("home").exists());
     let missing = run(root, &["cfg", "set", "logging.level", "warn"]);

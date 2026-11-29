@@ -90,11 +90,16 @@ impl Saver for S3Saver {
             })?)?;
             let attributes = crate::attributes::encode(source);
             let upload_id = if plan.parts > 0 {
-                let response = mutate(async {
-                    self.store.client.create_multipart_upload().bucket(&id.authority).key(&id.key)
-                        .set_metadata(Some(attributes.clone())).storage_class(storage_class(self.class)).checksum_algorithm(SdkAlgorithm::Crc32).checksum_type(ChecksumType::FullObject)
-                        .send().await.map_err(|e| sdk_error("s3-create-upload", destination, e, true))
-                }, cancel, destination).await.map_err(|mut e| { if e.outcome == OperationState::Unknown { e.context.causes.push("upload ID unavailable; incomplete upload may remain for Lifecycle cleanup".into()); } e })?;
+                let response = mutate(self.store.authenticated(cancel, |config| {
+                    let attributes = attributes.clone();
+                    async move {
+                        self.store.client.create_multipart_upload().bucket(&id.authority).key(&id.key)
+                            .set_metadata(Some(attributes)).storage_class(storage_class(self.class))
+                            .checksum_algorithm(SdkAlgorithm::Crc32).checksum_type(ChecksumType::FullObject)
+                            .customize().config_override(config)
+                            .send().await.map_err(|e| sdk_error("s3-create-upload", destination, e, true))
+                    }
+                }), cancel, destination).await.map_err(|mut e| { if e.outcome == OperationState::Unknown { e.context.causes.push("upload ID unavailable; incomplete upload may remain for Lifecycle cleanup".into()); } e })?;
                 Some(
                     response
                         .upload_id()
@@ -248,9 +253,10 @@ impl S3WriteSession {
         if self.plan.part(number).map(|(_, n)| n) != Some(self.current.len() as u64) {
             return Err(self.integrity("part length does not match the upload plan"));
         }
+        // Reserve a shared slot before keeping a second part buffer, so uploads
+        // cannot each accumulate their own four in-flight part bodies.
+        let slot = self.store.transfer_slot(cancel).await?;
         let body = self.current.split().freeze();
-        // Four in-flight immutable Bytes plus one assembly allocation. There is
-        // no unbounded queue and no retry copy of the request body.
         self.current = BytesMut::with_capacity(
             self.plan
                 .part(number + 1)
@@ -265,62 +271,77 @@ impl S3WriteSession {
             .inflight
             .schedule(
                 async move {
+                    let _slot = slot;
                     if let Some(failure) = failed.borrow().as_ref() {
                         return Err(failure.error.clone());
                     }
+                    operation.check("s3-upload-part")?;
+                    let length = body.len() as u64;
                     let checksum = crc(CRC32.checksum(&body));
                     let id = store.id(&destination, true)?;
-                    let (body, progress) = super::progress::body(body);
-                    let sent = async {
-                        let output = store
-                            .client
-                            .upload_part()
-                            .bucket(&id.authority)
-                            .key(&id.key)
-                            .upload_id(upload_id)
-                            .part_number(number as i32)
-                            .content_length(body.size_hint().0 as i64)
-                            .checksum_crc32(&checksum)
-                            .body(body)
-                            .customize()
-                            .config_override(super::progress::upload_timeouts())
-                            .send()
-                            .await
-                            .map_err(|e| sdk_error("s3-upload-part", &destination, e, true))?;
-                        if output.checksum_crc32().is_some_and(|v| v != checksum) {
-                            return Err(OperationError::new(
-                                ErrorKind::Integrity,
-                                "s3-upload-part",
-                                "part response checksum mismatch",
-                            ));
-                        }
-                        let etag = output.e_tag().filter(|s| !s.is_empty()).ok_or_else(|| {
-                            OperationError::new(
-                                ErrorKind::Integrity,
-                                "s3-upload-part",
-                                "part response has no ETag",
+                    let sent = store.authenticated(&operation, |config| {
+                        let (body, progress) = super::progress::body(body.clone(), None);
+                        let (store, destination, upload_id, checksum) =
+                            (&store, &destination, &upload_id, &checksum);
+                        async move {
+                            let output = super::progress::request(
+                                async {
+                                    store
+                                        .client
+                                        .upload_part()
+                                        .bucket(&id.authority)
+                                        .key(&id.key)
+                                        .upload_id(upload_id)
+                                        .part_number(number as i32)
+                                        .content_length(body.size_hint().0 as i64)
+                                        .checksum_crc32(checksum)
+                                        .body(body)
+                                        .customize()
+                                        .config_override(super::progress::upload_timeouts(config))
+                                        .send()
+                                        .await
+                                        .map_err(|e| {
+                                            sdk_error("s3-upload-part", destination, e, true)
+                                        })
+                                },
+                                progress,
+                                destination,
                             )
-                        })?;
-                        Ok(CompletedPart::builder()
-                            .part_number(number as i32)
-                            .e_tag(etag)
-                            .checksum_crc32(checksum)
-                            .build())
-                    };
-                    let result = tokio::time::timeout(
-                        API_TIMEOUT,
-                        super::progress::request(sent, progress, &destination),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(unknown(
-                            &destination,
-                            "s3-upload-part",
-                            "part operation timed out",
-                        ))
+                            .await?;
+                            if output.checksum_crc32().is_some_and(|v| v != checksum) {
+                                return Err(OperationError::new(
+                                    ErrorKind::Integrity,
+                                    "s3-upload-part",
+                                    "part response checksum mismatch",
+                                ));
+                            }
+                            let etag =
+                                output.e_tag().filter(|s| !s.is_empty()).ok_or_else(|| {
+                                    OperationError::new(
+                                        ErrorKind::Integrity,
+                                        "s3-upload-part",
+                                        "part response has no ETag",
+                                    )
+                                })?;
+                            Ok(CompletedPart::builder()
+                                .part_number(number as i32)
+                                .e_tag(etag)
+                                .checksum_crc32(checksum)
+                                .build())
+                        }
                     });
+                    let result = tokio::time::timeout(API_TIMEOUT, sent)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(
+                                unknown(&destination, "s3-upload-part", "part operation timed out")
+                                    .retryable(),
+                            )
+                        });
+                    if result.is_ok() {
+                        operation.transfer_bytes(length);
+                    }
                     if let Err(error) = &result {
-                        operation.record_failure();
                         failed.send_if_modified(|slot| {
                             if slot.is_none() {
                                 *slot = Some(Failure {
@@ -332,6 +353,7 @@ impl S3WriteSession {
                                 false
                             }
                         });
+                        operation.record_error(error);
                     }
                     result
                 },
@@ -430,33 +452,46 @@ impl WriteSession for S3WriteSession {
             let checksum = crc(std::mem::replace(&mut self.full_crc, CRC32.digest()).finalize());
             let id = self.store.id(&self.destination, true)?.clone();
             if self.plan.parts == 0 {
-                let (body, progress) = super::progress::body(self.current.split().freeze());
+                let _slot = self.store.transfer_slot(cancel).await?;
+                let body = self.current.split().freeze();
+                let this = &*self;
                 let output = mutate(
-                    super::progress::request(
-                        async {
-                            self.store
-                                .client
-                                .put_object()
-                                .set_metadata(Some(self.attributes.clone()))
-                                .bucket(&id.authority)
-                                .key(&id.key)
-                                .storage_class(storage_class(self.class))
-                                .content_length(self.plan.size as i64)
-                                .checksum_crc32(&checksum)
-                                .body(body)
-                                .customize()
-                                .config_override(super::progress::upload_timeouts())
-                                .send()
-                                .await
-                                .map_err(|e| sdk_error("s3-put", &self.destination, e, true))
-                        },
-                        progress,
-                        &self.destination,
-                    ),
+                    self.store.authenticated(cancel, |config| {
+                        let (body, progress) =
+                            super::progress::body(body.clone(), Some(cancel.clone()));
+                        let (id, checksum) = (&id, &checksum);
+                        async move {
+                            super::progress::request(
+                                async {
+                                    this.store
+                                        .client
+                                        .put_object()
+                                        .set_metadata(Some(this.attributes.clone()))
+                                        .bucket(&id.authority)
+                                        .key(&id.key)
+                                        .storage_class(storage_class(this.class))
+                                        .content_length(this.plan.size as i64)
+                                        .checksum_crc32(checksum)
+                                        .body(body)
+                                        .customize()
+                                        .config_override(super::progress::upload_timeouts(config))
+                                        .send()
+                                        .await
+                                        .map_err(|e| {
+                                            sdk_error("s3-put", &this.destination, e, true)
+                                        })
+                                },
+                                progress,
+                                &this.destination,
+                            )
+                            .await
+                        }
+                    }),
                     cancel,
                     &self.destination,
                 )
                 .await?;
+                cancel.verifying_transfer();
                 if output.checksum_crc32().is_some_and(|v| v != checksum) {
                     return Err(unknown(
                         &self.destination,
@@ -479,26 +514,34 @@ impl WriteSession for S3WriteSession {
                 self.inflight
                     .validate_complete(self.plan.parts, self.completed.len())?;
                 cancel.check("s3-complete")?;
+                cancel.verifying_transfer();
                 self.completed.sort_by_key(|p| p.part_number());
                 let parts = CompletedMultipartUpload::builder()
                     .set_parts(Some(std::mem::take(&mut self.completed)))
                     .build();
+                let this = &*self;
                 let output = mutate(
-                    async {
-                        self.store
-                            .client
-                            .complete_multipart_upload()
-                            .bucket(&id.authority)
-                            .key(&id.key)
-                            .upload_id(self.upload_id.as_deref().expect("multipart session"))
-                            .multipart_upload(parts)
-                            .checksum_type(ChecksumType::FullObject)
-                            .checksum_crc32(&checksum)
-                            .mpu_object_size(self.plan.size as i64)
-                            .send()
-                            .await
-                            .map_err(|e| sdk_error("s3-complete", &self.destination, e, true))
-                    },
+                    self.store.authenticated(cancel, |config| {
+                        let parts = parts.clone();
+                        let (id, checksum) = (&id, &checksum);
+                        async move {
+                            this.store
+                                .client
+                                .complete_multipart_upload()
+                                .bucket(&id.authority)
+                                .key(&id.key)
+                                .upload_id(this.upload_id.as_deref().expect("multipart session"))
+                                .multipart_upload(parts)
+                                .checksum_type(ChecksumType::FullObject)
+                                .checksum_crc32(checksum)
+                                .mpu_object_size(this.plan.size as i64)
+                                .customize()
+                                .config_override(config)
+                                .send()
+                                .await
+                                .map_err(|e| sdk_error("s3-complete", &this.destination, e, true))
+                        }
+                    }),
                     cancel,
                     &self.destination,
                 )
@@ -572,15 +615,23 @@ impl WriteSession for S3WriteSession {
                     "s3-abort",
                     "Abort response was not confirmed",
                 )));
+                let this = &*self;
+                let cleanup = CancelContext::new().with_deadline(deadline);
                 let result = timeout_at(
                     deadline,
-                    self.store
-                        .client
-                        .abort_multipart_upload()
-                        .bucket(&id.authority)
-                        .key(&id.key)
-                        .upload_id(upload_id)
-                        .send(),
+                    self.store.authenticated(&cleanup, |config| async move {
+                        this.store
+                            .client
+                            .abort_multipart_upload()
+                            .bucket(&id.authority)
+                            .key(&id.key)
+                            .upload_id(upload_id)
+                            .customize()
+                            .config_override(config)
+                            .send()
+                            .await
+                            .map_err(|e| sdk_error("s3-abort", &this.destination, e, true))
+                    }),
                 )
                 .await
                 .map_err(|_| {
@@ -590,8 +641,7 @@ impl WriteSession for S3WriteSession {
                         "Abort timed out; upload may remain",
                     )
                 })?
-                .map(|_| ())
-                .map_err(|e| sdk_error("s3-abort", &self.destination, e, true));
+                .map(|_| ());
                 self.abort_result = Some(result.clone());
                 result?;
             }
@@ -637,10 +687,6 @@ pub(super) async fn mutate<T>(
             .map_err(|_| unknown(destination, "s3-mutation", "cancelled mutation response is unknown"))?,
     };
     result.unwrap_or_else(|_| {
-        Err(unknown(
-            destination,
-            "s3-mutation",
-            "mutation operation timed out",
-        ))
+        Err(unknown(destination, "s3-mutation", "mutation operation timed out").retryable())
     })
 }

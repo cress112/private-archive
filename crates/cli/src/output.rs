@@ -1,11 +1,16 @@
+use crate::progress::{TerminalProgress, dimensions};
 use archive_domain::*;
 use archive_sync::*;
 use std::{
     fs::File,
     io::{self, IsTerminal, Write},
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
-    os::unix::fs::FileTypeExt,
-    sync::atomic::{AtomicU64, Ordering},
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use tokio::{io::unix::AsyncFd, sync::Mutex};
 struct Descriptor {
@@ -111,35 +116,163 @@ pub struct Console {
     stdout: Mutex<Output>,
     stderr: Mutex<Output>,
     flags: (i32, i32, Option<i32>),
-    files: AtomicU64,
-    bytes: AtomicU64,
     log_level: LogLevel,
     stderr_terminal: bool,
+    live: Option<LiveProgress>,
+}
+
+struct LiveProgress {
+    progress: Option<Arc<Progress>>,
+    remote: Arc<RemoteActivity>,
+    display: Mutex<TerminalProgress>,
+    shared_terminal: bool,
+    paused: AtomicBool,
+}
+
+struct ProgressPause<'a>(Option<&'a AtomicBool>);
+impl Drop for ProgressPause<'_> {
+    fn drop(&mut self) {
+        if let Some(paused) = self.0 {
+            paused.store(false, Ordering::Release);
+        }
+    }
+}
+
+async fn clear_frame(display: &mut TerminalProgress, stderr: &mut Output) -> io::Result<()> {
+    if display.drawn != 0 {
+        stderr
+            .write(format!("\x1b[{}F\x1b[J", display.drawn).as_bytes())
+            .await?;
+        display.drawn = 0;
+    }
+    Ok(())
 }
 fn output_error(error: io::Error) -> OperationError {
     OperationError::new(ErrorKind::Io, "cli-output", error.to_string())
 }
 impl Console {
-    pub fn new(log_level: LogLevel) -> Result<Self, OperationError> {
+    pub fn new(command: &str, log_level: LogLevel) -> Result<Self, OperationError> {
         // Capture both original flags before modifying either descriptor (2>&1
         // can share an open file description).
         let input_flags = unsafe { libc::fcntl(0, libc::F_GETFL) };
         let out = Descriptor::duplicate(1).map_err(output_error)?;
         let err = Descriptor::duplicate(2).map_err(output_error)?;
+        let stderr_terminal = err.file.is_terminal();
         let flags = (
             out.flags,
             err.flags,
             (input_flags >= 0).then_some(input_flags),
         );
+        let kind = match command {
+            "cp" => Some(ProgressKind::Copy),
+            "rm" => Some(ProgressKind::Remove),
+            "mv" => Some(ProgressKind::Move),
+            _ => None,
+        };
+        let live = (matches!(command, "cp" | "rm" | "mv" | "restore" | "reconcile")
+            && stderr_terminal
+            && log_level.allows(LogLevel::Info)
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb"))
+        .then(|| LiveProgress {
+            progress: kind.map(|kind| Arc::new(Progress::new(kind, None))),
+            remote: Arc::new(RemoteActivity::new(None)),
+            display: Mutex::default(),
+            shared_terminal: out.file.is_terminal()
+                && out
+                    .file
+                    .metadata()
+                    .ok()
+                    .zip(err.file.metadata().ok())
+                    .is_some_and(|(out, err)| out.rdev() == err.rdev()),
+            paused: AtomicBool::new(false),
+        });
         Ok(Self {
             stdout: Mutex::new(Output::new(out).map_err(output_error)?),
             stderr: Mutex::new(Output::new(err).map_err(output_error)?),
             flags,
-            files: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
             log_level,
-            stderr_terminal: std::io::stderr().is_terminal(),
+            stderr_terminal,
+            live,
         })
+    }
+    pub fn live_context(&self, cancel: &CancelContext) -> Option<CancelContext> {
+        let live = self.live.as_ref()?;
+        let cancel = cancel.clone().with_remote_activity(live.remote.clone());
+        Some(match &live.progress {
+            Some(progress) => cancel.with_progress(progress.clone()),
+            None => cancel,
+        })
+    }
+    pub async fn draw_progress(&self, final_frame: bool) -> Result<(), OperationError> {
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        let mut display = live.display.lock().await;
+        if live.paused.load(Ordering::Acquire) && !final_frame {
+            return Ok(());
+        }
+        let snapshot = live.progress.as_deref().map(Progress::snapshot);
+        let remote = live.remote.snapshot();
+        let size = dimensions();
+        if !final_frame && !display.needs_redraw(snapshot.as_ref(), remote.as_ref(), size) {
+            return Ok(());
+        }
+        let mut stderr = self.stderr.lock().await;
+        clear_frame(&mut display, &mut stderr)
+            .await
+            .map_err(output_error)?;
+        let (archive, lines) = display.frame(snapshot, remote, size, final_frame);
+        for row in archive {
+            if live.shared_terminal && row.phase == FilePhase::Complete {
+                self.stdout
+                    .lock()
+                    .await
+                    .line(&row.receipt())
+                    .await
+                    .map_err(output_error)?;
+            } else {
+                stderr.line(&row.receipt()).await.map_err(output_error)?;
+            }
+        }
+        if !lines.is_empty() {
+            let mut block = lines.join("\n");
+            block.push('\n');
+            stderr.write(block.as_bytes()).await.map_err(output_error)?;
+        }
+        if !final_frame {
+            display.drawn = lines.len();
+        }
+        Ok(())
+    }
+
+    async fn diagnostic_line(&self, text: &str) -> Result<(), OperationError> {
+        if let Some(live) = &self.live {
+            let mut display = live.display.lock().await;
+            let mut stderr = self.stderr.lock().await;
+            clear_frame(&mut display, &mut stderr)
+                .await
+                .map_err(output_error)?;
+            stderr.line(text).await.map_err(output_error)
+        } else {
+            self.stderr
+                .lock()
+                .await
+                .line(text)
+                .await
+                .map_err(output_error)
+        }
+    }
+
+    fn pause_progress(&self) -> ProgressPause<'_> {
+        let paused = self.live.as_ref().map(|live| &live.paused);
+        if let Some(paused) = paused {
+            paused.store(true, Ordering::Release);
+        }
+        ProgressPause(paused)
+    }
+
+    async fn refresh_progress(&self) {
+        let _ = tokio::time::timeout(Duration::from_millis(100), self.draw_progress(false)).await;
     }
     pub fn restore_flags(&self) {
         unsafe {
@@ -154,9 +287,22 @@ impl Console {
         self.log(LogLevel::Info, text).await
     }
     pub async fn result(&self, text: &str) -> Result<(), OperationError> {
-        let mut out = self.stdout.lock().await;
-        out.write(text.as_bytes()).await.map_err(output_error)?;
-        out.write(b"\n").await.map_err(output_error)
+        let _display = if let Some(live) = self.live.as_ref().filter(|live| live.shared_terminal) {
+            let mut display = live.display.lock().await;
+            let mut stderr = self.stderr.lock().await;
+            clear_frame(&mut display, &mut stderr)
+                .await
+                .map_err(output_error)?;
+            Some(display)
+        } else {
+            None
+        };
+        self.stdout
+            .lock()
+            .await
+            .line(text)
+            .await
+            .map_err(output_error)
     }
     pub async fn raw(&self, text: &str) -> Result<(), OperationError> {
         self.stdout
@@ -178,12 +324,7 @@ impl Console {
         if !self.log_level.allows(level) {
             return Ok(());
         }
-        self.stderr
-            .lock()
-            .await
-            .line(text)
-            .await
-            .map_err(output_error)
+        self.diagnostic_line(text).await
     }
     pub async fn error(&self, error: &OperationError) {
         let message = format!(
@@ -244,26 +385,20 @@ impl OperationObserver for Console {
     }
     fn copied<'a>(&'a self, outcome: CopyOutcome) -> PortFuture<'a, ()> {
         Box::pin(async move {
-            self.stdout
-                .lock()
-                .await
-                .line(&format!(
-                    "copy {:?} -> {:?} ({} bytes)",
-                    outcome.source.display(),
-                    outcome.destination.display(),
-                    outcome.bytes
-                ))
-                .await
-                .map_err(output_error)?;
-            let files = self.files.fetch_add(1, Ordering::Relaxed) + 1;
-            let bytes = self.bytes.fetch_add(outcome.bytes, Ordering::Relaxed) + outcome.bytes;
-            if self.stderr_terminal && self.log_level.allows(LogLevel::Info) {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    self.diagnostic(&format!("progress: {files} files, {bytes} bytes completed")),
-                )
-                .await;
+            if !self.live.as_ref().is_some_and(|live| live.shared_terminal) {
+                self.stdout
+                    .lock()
+                    .await
+                    .line(&format!(
+                        "copy {:?} -> {:?} ({} bytes)",
+                        outcome.source.display(),
+                        outcome.destination.display(),
+                        outcome.bytes
+                    ))
+                    .await
+                    .map_err(output_error)?;
             }
+            self.refresh_progress().await;
             Ok(())
         })
     }
@@ -333,6 +468,7 @@ impl RemoveObserver for Console {
         cancel: &'a CancelContext,
     ) -> PortFuture<'a, bool> {
         Box::pin(async move {
+            let _pause = self.pause_progress();
             let prompt = format!(
                 "remove {:?}: {} objects, {} bytes. Type yes to continue:",
                 root.display(),
@@ -344,7 +480,7 @@ impl RemoveObserver for Console {
             );
             tokio::select! {
                 _=cancel.cancelled()=>{cancel.check("rm-confirm")?;unreachable!()},
-                result=async {self.stderr.lock().await.line(&prompt).await.map_err(output_error)}=>result?,
+                result=self.diagnostic_line(&prompt)=>result?,
             }
             let fd = Descriptor::duplicate(0).map_err(output_error)?;
             if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fd.flags | libc::O_NONBLOCK) }
@@ -387,8 +523,12 @@ impl RemoveObserver for Console {
     }
     fn removed<'a>(&'a self, location: Location) -> PortFuture<'a, ()> {
         Box::pin(async move {
-            self.result(&format!("remove {:?}", location.display()))
-                .await
+            if !self.live.as_ref().is_some_and(|live| live.shared_terminal) {
+                self.result(&format!("remove {:?}", location.display()))
+                    .await?;
+            }
+            self.refresh_progress().await;
+            Ok(())
         })
     }
     fn finished<'a>(&'a self, summary: RemoveSummary) -> PortFuture<'a, ()> {

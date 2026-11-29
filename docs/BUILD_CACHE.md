@@ -1,20 +1,21 @@
-# ビルドcacheとディスク容量
+# ビルドと配布物の管理
 
-2026-11-23、利用者指示により不要なCargo生成物・Docker image/build cacheを定期的に整理する。配備済みCLI/GUI/.app・fixture/ARM実行物・検証記録・設定/DB・Terraform stateは保持する。
-
-このworkspaceでは `target/bin` や `target/apps` に配備物も置いているため、ルートの `target` 全体を削除する `cargo clean` は使わず、ビルド専用targetかpackageを指定する。現在のMacのbuild cacheは `target/p2`。
+配布先には最新版の CLI `target/bin/private-archive-latest` と macOS アプリ `target/apps/Private Archive.app` を置く。コンパイル・検証には専用の作業ディレクトリを使う。配布前に稼働中のプロセスが使っている実行ファイルを照合し、更新対象から外す。
 
 ```sh
-# 自分のビルド/リンク処理が終了し、配備物をコピーしてから行う。
-CARGO_TARGET_DIR=target/p2 cargo clean -p private-archive-gui
 df -h .
-docker system df
-docker image prune -f
-docker builder prune --filter until=24h -f
+mkdir -p target
+archive_build_dir=$(mktemp -d "$PWD/target/archive-build.XXXXXX")
+CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+  cargo build --locked --target-dir "$archive_build_dir/cargo" \
+    -p private-archive -p private-archive-gui -j 2
+python3 scripts/package_macos.py --binary "$archive_build_dir/cargo/debug/private-archive-gui" \
+  --output "$archive_build_dir/Private Archive.app"
+codesign --verify --deep --strict "$archive_build_dir/Private Archive.app"
 ```
 
-実行中のARM buildで使うregistry/target volumeと、SeaweedFSのデータvolumeは削除しない。名前付きbuild imageの削除は、それを使うコンテナと受入が終了してから行う。再ビルドが必要になるため、必要なARM実行物を先に `target/arm64` へコピーする。
+パッケージ用スクリプトには新しい出力パスを渡す。通常版の引数、署名、アプリの起動を検証してから配布先を更新する。先に検証を行う場合は検証用バイナリを専用の場所に取り分ける。 [macOS の受入手順](TESTING.md#macos-パッケージ)
 
-今回の整理では、途中のGUI package/incremental約5GiB、配備後のpackage約4.6GiBに加え、最後にビルド専用の `target/p2` をcleanして10.1GiBを削除した。ARMビルド生成物891.4MiB、終了済み試験の一時問い合わせDB約249MiB、不要になったGUIクロス/runtime imageとDocker build cache 2.751GBも整理した。最終確認の空き容量は約22GiB。各数値は段階ごとの削除報告で、途中の再生成を含むため単純合計を空き容量の増分とはしない。
+ビルド前とリンク中に空き容量を確認する。配布物と作業場所を分け、試験と配布が終わったらその作業ディレクトリの中間生成物を片付ける。キャッシュを整理する場合は、対象をビルド専用の `--target-dir` または専用ディレクトリに限定する。
 
-GUIの大件数試験は一時DB/一時問い合わせ結果を使い、runner終了時にそれらを削除する。SeaweedFSのコンテナ・image・データvolume、名前付きvolume、配備物は保持した。配備物のhash・検証結果はdocs/validationへ残す。
+Docker の使用量は `docker system df` で確認する。ビルドや検証が終わったコンテナ・イメージ・キャッシュを選んで整理し、SeaweedFS のデータ領域と稼働中のビルド領域は引き続き利用する。必要な検証結果は Markdown の記録にまとめる。

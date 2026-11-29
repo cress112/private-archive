@@ -1,4 +1,5 @@
 target/
+/docs/validation/
 tmp*
 .DS_Store
 

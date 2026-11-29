@@ -30,7 +30,7 @@
 - SlintのGUIからも指定ディレクトリ配下の再照合として同じユースケースを呼ぶ。ローカル再読込とリモート更新の経路を分け、GUIの表示・起動だけからリモート経路を起動しない。
 - 結果・warning・進捗はOperationObserver、キャンセルはCancelContextへ渡し、コアから端末入出力を参照しない。キュー・最大件数・本文bufferは転送計画で制限する。
 
-Phase 1はP1-15まで実装・受入済み。[最終検証](../../PHASE1_VALIDATION.md)を参照。以下の各実装節はその段階の記録で、当時の後続タスクはP1-09〜P1-15で完了した。
+Phase 1はP1-15まで実装・受入済み。[最終検証](../PHASE1_VALIDATION.md)を参照。以下の各実装節はその段階の記録で、当時の後続タスクはP1-09〜P1-15で完了した。
 
 ## P1-02/P1-03の実装
 
@@ -48,7 +48,7 @@ Phase 1はP1-15まで実装・受入済み。[最終検証](../../PHASE1_VALIDAT
 
 ## 後続の決定待ち
 
-P1-04/P1-05ではinfraに`S3Store` / `S3Loader` / `S3Saver`を追加した。[S3 adapter検証記録](../../S3_ADAPTER_VALIDATION.md)にSDK構成・認証・メモリ上限・timeout・故障応答・Docker往復の結果を記載する。SDK型はinfraに閉じ込める。`WriteSession::failure`を追加し、非同期part失敗で本文待機中のproducerを起こす。`CancelContext`は最初の取消時刻を保持し、後始末が段階ごとに延長されないようにした。cursorのEntryはBoxで1件ずつ返す。checksum種別を取得できない場合はUnknownとして扱い、FULL_OBJECTを推測しない。
+P1-04/P1-05ではinfraに`S3Store` / `S3Loader` / `S3Saver`を追加した。[S3 adapter検証記録](../S3_ADAPTER_VALIDATION.md)にSDK構成・認証・メモリ上限・timeout・故障応答・Docker往復の結果を記載する。SDK型はinfraに閉じ込める。`WriteSession::failure`を追加し、非同期part失敗で本文待機中のproducerを起こす。`CancelContext`は最初の取消時刻を保持し、後始末が段階ごとに延長されないようにした。cursorのEntryはBoxで1件ずつ返す。checksum種別を取得できない場合はUnknownとして扱い、FULL_OBJECTを推測しない。
 
 ## 残作業
 
@@ -64,11 +64,11 @@ S3インデックスの取得・書戻しとの接続はP2-02、rm/復元固有�
 
 `SaveOutcome.observed`はadapterが既に取得した宛先metadataを返す。S3 copyは検証用の宛先HEADを再利用し、upload後はindexが利用可能な場合だけ対応する宛先を照会する。後者の失敗はindex warningであり、確定した本文成功を覆さない。結果は逐次awaitするためbackpressureがあり、コアで結果一覧を保持しない。
 
-DiskPlanは管理indexと独立したDB/workerを持ち、remote identityの一意制約と同じ宛先FS上の名前検査で衝突を検出する。private manifest内のlocal pathはOS bytesを保持する。本文を保存せず、1件ずつ読み出す。詳細・66件の最終検証・未確認範囲は [検証記録](../../CORE_COPY_VALIDATION.md)。属性はP1-09、コア全体の停止/後始末予算とCLI受入はP1-10/P1-11/P1-14に残す。
+DiskPlanは管理indexと独立したDB/workerを持ち、remote identityの一意制約と同じ宛先FS上の名前検査で衝突を検出する。private manifest内のlocal pathはOS bytesを保持する。本文を保存せず、1件ずつ読み出す。詳細・66件の最終検証・未確認範囲は [検証記録](../CORE_COPY_VALIDATION.md)。属性はP1-09、コア全体の停止/後始末予算とCLI受入はP1-10/P1-11/P1-14に残す。
 
 ## P1-10の共通停止予算
 
-1操作ごとに新しいCancelContextを作り、最初の取消/要求操作失敗の時刻を共有する。contextのfailure時刻は終端であり、失敗後の別コマンドへ再利用しない。partの背景失敗も直ちにrecord_failureし、`ancillary`がindex/observer等の待機にstop+47秒までの上限を適用する。PlanStoreへ残りのcleanup deadlineを渡し、dropでも後始末予算を取り直さない。操作の成功を確認済みなら通知とindex反映を試み、全体の最初の停止原因をCLI終了コードに使う。CLIの最終エラー出力も同じ50秒予算に含める。検証は [Phase 1記録](../../PHASE1_VALIDATION.md) を参照。
+1操作ごとに新しいCancelContextを作り、最初の取消/要求操作失敗の時刻を共有する。contextのfailure時刻は終端であり、失敗後の別コマンドへ再利用しない。partの背景失敗も直ちにrecord_failureし、`ancillary`がindex/observer等の待機にstop+47秒までの上限を適用する。PlanStoreへ残りのcleanup deadlineを渡し、dropでも後始末予算を取り直さない。操作の成功を確認済みなら通知とindex反映を試み、全体の最初の停止原因をCLI終了コードに使う。CLIの最終エラー出力も同じ50秒予算に含める。検証は [Phase 1記録](../PHASE1_VALIDATION.md) を参照。
 
 ## インデックスのファイル転送境界（2026-11-22、D-07確定）
 

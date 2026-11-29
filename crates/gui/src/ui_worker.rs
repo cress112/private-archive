@@ -1,149 +1,98 @@
 use crate::*;
 use archive_config::Paths;
 use archive_domain::*;
-use archive_sync::{CancelContext, PortFuture, ReconcileObserver, ReconcileSummary};
 use private_archive_gui::{
-    PreparedGui, StartupError,
-    browser::{Browser, details, input},
+    StartupError,
+    browser::{Browser, SIZE_DETAIL_ROW, details, format_size, input},
     cache::{Page, Row},
-    reconcile::{self, Target},
+    jobs::{Job, JobId, Outcome},
+    operations::Request,
+    reconcile::Target,
     settings,
 };
-use std::collections::VecDeque;
-use std::num::NonZeroU32;
-use tokio::task::JoinHandle;
+use std::{num::NonZeroU32, time::SystemTime};
 
-#[derive(Default)]
-struct LiveState {
-    status: String,
-    log: VecDeque<String>,
-    bytes: usize,
-    observed: u64,
-    ignored: u64,
-    completed_observed: u64,
-    completed_ignored: u64,
-}
-#[derive(Clone)]
-struct Observer {
-    weak: slint::Weak<AppWindow>,
-    state: Arc<Mutex<LiveState>>,
-    queued: Arc<AtomicBool>,
-    level: LogLevel,
-    shared: Arc<Shared>,
-    operation_id: u64,
-}
-impl Observer {
-    fn publish(&self) {
-        if self.queued.swap(true, Ordering::AcqRel) {
+fn publish_reconcile(
+    weak: &slint::Weak<AppWindow>,
+    shared: &Arc<Shared>,
+    job: Arc<Job>,
+    finished: bool,
+) {
+    if !finished && shared.reconcile_update_pending.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let state = shared.clone();
+    let sent = weak.upgrade_in_event_loop(move |ui| {
+        if !finished {
+            state
+                .reconcile_update_pending
+                .store(false, Ordering::Release);
+        }
+        if state.closing.load(Ordering::Acquire) {
             return;
         }
-        let this = self.clone();
-        let weak = self.weak.clone();
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            if this.operation_id != this.shared.operation_id.load(Ordering::Acquire)
-                || this.shared.closing.load(Ordering::Acquire)
-            {
-                this.queued.store(false, Ordering::Release);
-                return;
-            }
-            let state = this.state.lock().unwrap();
-            if !state.status.is_empty() && ui.get_reconciling() {
-                ui.set_status(state.status.clone().into());
-            }
-            ui.set_diagnostics(
-                state
-                    .log
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .into(),
-            );
-            this.queued.store(false, Ordering::Release);
-        });
-    }
-    fn log(&self, level: LogLevel, message: String) {
-        if !self.level.allows(level) {
+        let snapshot = job.snapshot();
+        if !finished && snapshot.outcome.is_some() {
             return;
         }
-        let mut message = message;
-        truncate(&mut message, 8192);
-        let mut state = self.state.lock().unwrap();
-        let line = format!("{}: {message}", level.as_str());
-        state.bytes += line.len();
-        state.log.push_back(line);
-        while state.bytes > 60 * 1024 {
-            if let Some(old) = state.log.pop_front() {
-                state.bytes = state.bytes.saturating_sub(old.len());
-            } else {
-                break;
+        let counts = snapshot.counts;
+        let mut failure = None;
+        let mut status = match snapshot.outcome {
+            Some(Outcome::Success) => format!(
+                "再照合完了 · 取得 {}件 · 削除反映 {}件 · 除外 {}件",
+                counts.observed, counts.removed, counts.ignored
+            ),
+            Some(Outcome::Cancelled(error)) => {
+                let suffix = if error.outcome == OperationState::Unknown {
+                    " · 成否不明"
+                } else {
+                    ""
+                };
+                format!(
+                    "再照合を取り消しました · 取得済み {}件を保持{suffix}",
+                    counts.observed
+                )
             }
-        }
-        drop(state);
-        self.publish();
-    }
-}
-impl ReconcileObserver for Observer {
-    fn ignored<'a>(&'a self, w: Warning, _direct: bool) -> PortFuture<'a, ()> {
-        Box::pin(async move {
-            let mut state = self.state.lock().unwrap();
-            state.ignored += 1;
-            let first = state.ignored == 1;
-            state.status = format!(
+            Some(Outcome::Failed(error) | Outcome::Declined(error)) => {
+                let mut message =
+                    format!("再照合失敗: {error} {}", error.context.causes.join(" · "));
+                if error.outcome == OperationState::Unknown {
+                    message.push_str(" · 成否不明");
+                }
+                failure = Some(message.clone());
+                message
+            }
+            None if snapshot.cancelling => "取消中… 取得済みの反映を保持します".into(),
+            None => format!(
                 "再照合中 · 取得 {}件 · 除外 {}件",
-                state.observed, state.ignored
-            );
-            drop(state);
-            if first {
-                self.log(LogLevel::Info, "ignore対象がありました".into());
+                counts.observed, counts.ignored
+            ),
+        };
+        if !finished
+            && !snapshot.cancelling
+            && let Some(current) = snapshot.current
+        {
+            status.push_str(" · ");
+            status.push_str(&current);
+        }
+        truncate(&mut status, 16384);
+        ui.set_status(status.into());
+        ui.set_diagnostics(snapshot.diagnostics.into());
+        if finished {
+            ui.set_reconciling(false);
+            if let Some(mut message) = failure {
+                truncate(&mut message, 16384);
+                ui.set_error_message(message.into());
             }
-            self.log(LogLevel::Debug, format!("ignore {}", w.uri));
-            self.publish();
-            Ok(())
-        })
-    }
-    fn progress<'a>(&'a self, current: Location, summary: ReconcileSummary) -> PortFuture<'a, ()> {
-        Box::pin(async move {
-            let mut uri = current.display();
-            truncate(&mut uri, 2048);
-            let mut state = self.state.lock().unwrap();
-            state.observed = state.completed_observed + summary.observed;
-            state.ignored = state.completed_ignored + summary.ignored;
-            state.status = format!(
-                "再照合中 · 取得 {}件 · 除外 {}件 · {uri}",
-                state.observed, state.ignored
-            );
-            drop(state);
-            self.publish();
-            Ok(())
-        })
-    }
-    fn finished<'a>(&'a self, summary: ReconcileSummary, succeeded: bool) -> PortFuture<'a, ()> {
-        Box::pin(async move {
-            {
-                let mut state = self.state.lock().unwrap();
-                state.completed_observed += summary.observed;
-                state.completed_ignored += summary.ignored;
-            }
-            if summary.ignored > 0 {
-                self.log(
-                    LogLevel::Info,
-                    format!("ignore: {} observed exclusions", summary.ignored),
-                );
-            }
-            if !succeeded {
-                self.log(
-                    LogLevel::Warn,
-                    format!(
-                        "再照合未完了: 取得済み {}件を保持、未取得範囲の削除照合なし",
-                        summary.observed
-                    ),
-                );
-            }
-            Ok(())
-        })
+        }
+    });
+    if !finished && sent.is_err() {
+        shared
+            .reconcile_update_pending
+            .store(false, Ordering::Release);
     }
 }
+
 fn truncate(text: &mut String, max: usize) {
     if text.len() > max {
         let mut n = max;
@@ -161,13 +110,22 @@ fn error(weak: &slint::Weak<AppWindow>, message: String) {
         ui.set_loading(false);
     });
 }
+
+#[derive(Clone, Copy)]
+struct CursorUpdate {
+    column: usize,
+    keep_rows: bool,
+}
+
 fn snapshot(
     weak: &slint::Weak<AppWindow>,
     browser: &Browser,
     generation: u64,
     sender: mpsc::Sender<Command>,
     shared: Arc<Shared>,
+    reveal: Option<CursorUpdate>,
 ) {
+    let listing = browser.is_listing();
     let columns: Vec<_> = browser
         .columns
         .iter()
@@ -176,24 +134,37 @@ fn snapshot(
                 c.parent
                     .as_ref()
                     .map(|e| e.name().to_string())
-                    .unwrap_or_else(|| "バケット".into()),
+                    .unwrap_or_else(|| if listing { "一覧" } else { "バケット" }.into()),
                 c.listing.summary().entries,
                 c.selected_row,
                 c.parent
                     .as_ref()
                     .map(|e| format!("{}:{}", e.id.namespace, e.id.uri()))
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| {
+                        if listing {
+                            "一覧".into()
+                        } else {
+                            String::new()
+                        }
+                    }),
             )
         })
         .collect();
-    let detail = details(
-        browser
-            .columns
-            .iter()
-            .rev()
-            .find_map(|c| c.selected.as_ref()),
-    );
+    let selected = browser.selected();
+    let detail = details(selected);
+    let directory_size = selected
+        .filter(|entry| entry.kind == IndexEntryKind::Directory)
+        .map(|entry| {
+            let control = BrowseControl::default();
+            let task = browser
+                .prepared
+                .directory_size(entry.id.clone(), control.clone());
+            (tokio::runtime::Handle::current(), control, task)
+        });
     let label = browser.prepared.index_label();
+    let selected = selected
+        .map(|entry| ui_model::file_row(Row::from_entry(entry, SystemTime::now()), false))
+        .unwrap_or_default();
     let selected_file = browser
         .columns
         .last()
@@ -207,40 +178,84 @@ fn snapshot(
         }
         UI_STATE.with(|slot| {
             if let Some(state) = slot.borrow().as_ref() {
-                state.cache.borrow_mut().clear();
-                let mut models = state.models.borrow_mut();
-                models.clear();
-                let previous: Vec<_> = ui.get_columns().iter().collect();
-                let data: Vec<_> = columns
-                    .into_iter()
-                    .enumerate()
-                    .map(|(column, (title, count, selected, scope))| {
-                        let model = Rc::new(ui_model::PagedModel::new(
-                            generation,
-                            column,
-                            count.min(i32::MAX as u64) as usize,
-                            state.cache.clone(),
-                            sender.clone(),
-                        ));
-                        models.push(model.clone());
-                        ColumnData {
-                            title: title.into(),
-                            scroll_y: previous
-                                .get(column)
-                                .filter(|c| c.scope.as_str() == scope)
-                                .map_or(0., |c| c.scroll_y),
-                            width: previous.get(column).map_or(245., |c| c.width),
-                            scope: scope.into(),
-                            rows: ModelRc::from(model),
-                            selected: selected.and_then(|n| i32::try_from(n).ok()).unwrap_or(-1),
-                            count: format!("{count}件").into(),
-                        }
-                    })
-                    .collect();
-                ui.set_columns(ModelRc::new(VecModel::from(data)));
+                if ui.get_index_label().as_str() != label {
+                    operation_ui::clear_marks(&ui, state);
+                }
+                let current = ui.get_columns();
+                let mut previous: Vec<_> = current.iter().collect();
+                let kept = reveal.filter(|update| update.keep_rows);
+                let mut data: Vec<_> = if let Some(update) = kept {
+                    previous[update.column].selected = columns[update.column]
+                        .2
+                        .and_then(|n| i32::try_from(n).ok())
+                        .unwrap_or(-1);
+                    previous
+                } else {
+                    state.cache.borrow_mut().clear();
+                    let mut models = state.models.borrow_mut();
+                    models.clear();
+                    columns
+                        .into_iter()
+                        .enumerate()
+                        .map(|(column, (title, count, selected, scope))| {
+                            let model = Rc::new(ui_model::PagedModel::new(
+                                generation,
+                                column,
+                                count.min(i32::MAX as u64) as usize,
+                                state.cache.clone(),
+                                sender.clone(),
+                            ));
+                            models.push(model.clone());
+                            ColumnData {
+                                title: title.into(),
+                                scroll_y: previous
+                                    .get(column)
+                                    .filter(|c| c.scope.as_str() == scope)
+                                    .map_or(0., |c| c.scroll_y),
+                                width: previous.get(column).map_or(245., |c| c.width),
+                                scope: scope.into(),
+                                rows: ModelRc::from(model),
+                                selected: selected
+                                    .and_then(|n| i32::try_from(n).ok())
+                                    .unwrap_or(-1),
+                                count: format!("{count}件").into(),
+                            }
+                        })
+                        .collect()
+                };
+                let reveal_x = reveal.and_then(|update| {
+                    let column = update.column;
+                    let start = data.get(..column)?.iter().map(|c| c.width).sum();
+                    let total = data.iter().map(|c| c.width).sum();
+                    let target = data.get_mut(column)?;
+                    let row_height = ui.get_row_height();
+                    target.scroll_y = ui_model::reveal_offset(
+                        target.scroll_y,
+                        ui.get_column_rows_height(),
+                        target.selected.max(0) as f32 * row_height,
+                        row_height,
+                        target.rows.row_count() as f32 * row_height,
+                    );
+                    Some(ui_model::reveal_offset(
+                        ui.get_columns_x(),
+                        ui.get_columns_visible_width(),
+                        start,
+                        target.width,
+                        total,
+                    ))
+                });
+                if let Some(update) = kept {
+                    current.set_row_data(update.column, data[update.column].clone());
+                } else {
+                    ui.set_columns(ModelRc::new(VecModel::from(data)));
+                }
+                if let Some(x) = reveal_x {
+                    ui.set_columns_x(x);
+                }
             }
         });
         ui.set_index_label(label.into());
+        ui.set_selected_item(selected);
         ui.set_details(ModelRc::new(VecModel::from(
             detail
                 .into_iter()
@@ -250,6 +265,30 @@ fn snapshot(
                 })
                 .collect::<Vec<_>>(),
         )));
+        {
+            let mut current = shared.directory_size.lock().unwrap();
+            if let Some(previous) = current.take() {
+                previous.cancel();
+            }
+            if let Some((runtime, control, task)) = directory_size
+                && !shared.closing.load(Ordering::Acquire)
+            {
+                *current = Some(control.clone());
+                let weak = ui.as_weak();
+                runtime.spawn(async move {
+                    let value = task.await.map_or_else(|_| "計算失敗".into(), format_size);
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        if control.check().is_ok() {
+                            let details = ui.get_details();
+                            if let Some(mut row) = details.row_data(SIZE_DETAIL_ROW) {
+                                row.value = value.into();
+                                details.set_row_data(SIZE_DETAIL_ROW, row);
+                            }
+                        }
+                    });
+                });
+            }
+        }
         ui.set_selected_file(selected_file);
         ui.set_loading(false);
         ui.set_error_message("".into());
@@ -284,32 +323,6 @@ fn show_settings(
     });
     Ok(())
 }
-fn prepared_clone(prepared: &PreparedGui) -> PreparedGui {
-    PreparedGui {
-        paths: Paths {
-            home: prepared.paths.home.clone(),
-            cwd: prepared.paths.cwd.clone(),
-        },
-        settings: prepared.settings.clone(),
-        namespace: prepared.namespace.clone(),
-    }
-}
-async fn operation(
-    args: GuiArgs,
-    prepared: PreparedGui,
-    target: Target,
-    depth: Option<NonZeroU32>,
-    observer: Arc<Observer>,
-    cancel: CancelContext,
-) -> Result<ReconcileSummary, OperationError> {
-    let future = reconcile::execute(&args, &prepared, target, depth, observer.as_ref(), &cancel);
-    tokio::pin!(future);
-    tokio::select! {biased;
-        result=&mut future=>result,
-        _=cancel.cancelled()=>tokio::time::timeout_at(cancel.cleanup_deadline(),&mut future).await.unwrap_or_else(|_|Err(OperationError::new(ErrorKind::Cancelled,"gui-reconcile","取消の収束期限に達しました"))),
-    }
-}
-
 pub async fn run(
     args: GuiArgs,
     weak: slint::Weak<AppWindow>,
@@ -341,7 +354,7 @@ pub async fn run(
     *shared.browse.lock().unwrap() = None;
     let mut browser = match result {
         Ok(browser) => {
-            snapshot(&weak, &browser, 0, sender.clone(), shared.clone());
+            snapshot(&weak, &browser, 0, sender.clone(), shared.clone(), None);
             Some(browser)
         }
         Err(e) => {
@@ -352,54 +365,92 @@ pub async fn run(
             None
         }
     };
-    let mut task: Option<JoinHandle<Result<ReconcileSummary, OperationError>>> = None;
+    let mut reconcile_job = None;
     loop {
         if shared.closing.load(Ordering::Acquire) {
             break;
         }
-        tokio::select! {biased;
-                    _=shared.wake.notified()=>{if shared.closing.load(Ordering::Acquire){break;}}
-                    result=async {match task.as_mut(){Some(task)=>Some(task.await),None=>std::future::pending().await}}=>{
-                        task.take();let cancel=shared.operation.lock().unwrap().take();
-                        let result=result.unwrap().unwrap_or_else(|e|Err(OperationError::new(ErrorKind::Io,"gui-worker",e.to_string())));
-                        let text=match &result{Ok(s)=>format!("再照合完了 · 取得 {}件 · 削除反映 {}件 · 除外 {}件",s.observed,s.removed,s.ignored),Err(e) if e.kind==ErrorKind::Cancelled || cancel.as_ref().is_some_and(|c|c.is_cancelled() && c.cancelled_at()==c.stopped_at())=>"再照合を取り消しました · 取得済みの反映は保持".into(),Err(e)=>format!("再照合失敗: {e} {}",e.context.causes.join("; "))};
-                        let is_error=result.is_err();let message=text.clone();
-                        let _=weak.upgrade_in_event_loop(move |ui|{ui.set_reconciling(false);ui.set_status(message.clone().into());if is_error{ui.set_error_message(message.into());}});
-                        if let Some(browser)=browser.as_mut(){
-                            let g=shared.generation.load(Ordering::Acquire);let control=BrowseControl::default();*shared.browse.lock().unwrap()=Some(control.clone());
-                            if browser.refresh(None,None,control).await.is_ok(){snapshot(&weak,browser,g,sender.clone(),shared.clone());}
-                            *shared.browse.lock().unwrap()=None;
-                        }
-                        let _=weak.upgrade_in_event_loop(move |ui|{ui.set_status(text.clone().into());if is_error{ui.set_error_message(text.into());}});
+        tokio::select! {
+            _ = shared.wake.notified() => {}
+            _ = shared.jobs.changed() => {
+                publish_jobs(&weak, &shared);
+                if let Some(job) = reconcile_job.and_then(|id| shared.jobs.get(id)) {
+                    let finished = job.is_finished();
+                    if finished {
+                        reconcile_job = None;
+                        shared.reconcile_cancel.lock().unwrap().take();
                     }
-                    command=receiver.recv()=>{
-                        let Some(command)=command else{break;};
-        CommandContext{browser:&mut browser,task:&mut task,args:&args,paths:&paths,weak:&weak,sender:&sender,shared:&shared,exit:&exit}.handle(command).await;
-                    }
+                    publish_reconcile(&weak, &shared, job, finished);
                 }
-    }
-    if let Some(mut task) = task {
-        shared.cancel();
-        let deadline = shared
-            .operation
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|c| c.cleanup_deadline())
-            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(50));
-        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
-            task.abort();
+            }
+            command = receiver.recv() => {
+                let Some(command) = command else { break };
+                CommandContext {
+                    browser: &mut browser,
+                    reconcile_job: &mut reconcile_job,
+                    args: &args,
+                    paths: &paths,
+                    weak: &weak,
+                    sender: &sender,
+                    shared: &shared,
+                    exit: &exit,
+                }.handle(command).await;
+            }
         }
     }
+    shared.jobs.shutdown().await;
     drop(browser);
     let _ = slint::invoke_from_event_loop(|| {
         let _ = slint::quit_event_loop();
     });
 }
 
+fn publish_jobs(weak: &slint::Weak<AppWindow>, shared: &Arc<Shared>) {
+    if shared.jobs_update_pending.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let state = shared.clone();
+    if weak
+        .upgrade_in_event_loop(move |ui| {
+            state.jobs_update_pending.store(false, Ordering::Release);
+            if !state.closing.load(Ordering::Acquire) {
+                operation_ui::publish_jobs(&ui, &state);
+            }
+        })
+        .is_err()
+    {
+        shared.jobs_update_pending.store(false, Ordering::Release);
+    }
+}
+
+fn finish_form(
+    weak: &slint::Weak<AppWindow>,
+    shared: &Arc<Shared>,
+    result: Result<(), StartupError>,
+) {
+    let state = shared.clone();
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_form_busy(false);
+        match result {
+            Ok(()) => {
+                ui.set_form_kind(-1);
+                if ui.get_upload_active() {
+                    UI_STATE.with(|slot| {
+                        if let Some(state) = slot.borrow().as_ref() {
+                            selection_ui::reset_upload(&ui, state);
+                        }
+                    });
+                }
+                operation_ui::publish_jobs(&ui, &state);
+            }
+            Err(error) => ui.set_form_error(error.message.into()),
+        }
+    });
+}
+
 struct CommandContext<'a> {
     browser: &'a mut Option<Browser>,
-    task: &'a mut Option<JoinHandle<Result<ReconcileSummary, OperationError>>>,
+    reconcile_job: &'a mut Option<JobId>,
     args: &'a GuiArgs,
     paths: &'a Paths,
     weak: &'a slint::Weak<AppWindow>,
@@ -411,7 +462,7 @@ impl CommandContext<'_> {
     async fn handle(self, command: Command) {
         let Self {
             browser,
-            task,
+            reconcile_job,
             args,
             paths,
             weak,
@@ -420,6 +471,88 @@ impl CommandContext<'_> {
             exit,
         } = self;
         match command {
+            Command::FormSettings(kind) => {
+                let prepared = args.prepare(Paths {
+                    home: paths.home.clone(),
+                    cwd: paths.cwd.clone(),
+                });
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if ui.get_form_kind() != kind {
+                        return;
+                    }
+                    match prepared {
+                        Ok(prepared) => {
+                            let setting = if kind == 1 {
+                                format!(
+                                    "保存クラス {:?} · リトライ {}回",
+                                    prepared.settings.data_class.value,
+                                    prepared.settings.copy_retry_count.value
+                                )
+                            } else {
+                                format!("復元方式 {:?}", prepared.settings.restore_tier.value)
+                            };
+                            ui.set_form_effective(setting.into());
+                        }
+                        Err(error) => ui.set_form_error(error.message.into()),
+                    }
+                });
+            }
+            Command::Submit(operation_ui::Submission::List(query)) => {
+                let g = shared.advance();
+                let control = BrowseControl::default();
+                *shared.browse.lock().unwrap() = Some(control.clone());
+                let result: Result<(), StartupError> = async {
+                    if browser.is_none() {
+                        *browser = Some(
+                            Browser::new(
+                                args.prepare(Paths {
+                                    home: paths.home.clone(),
+                                    cwd: paths.cwd.clone(),
+                                })?,
+                                control.clone(),
+                            )
+                            .await?,
+                        );
+                    }
+                    browser
+                        .as_mut()
+                        .unwrap()
+                        .show_listing(query, control)
+                        .await?;
+                    Ok(())
+                }
+                .await;
+                *shared.browse.lock().unwrap() = None;
+                if let Some(browser) = browser.as_ref() {
+                    snapshot(weak, browser, g, sender.clone(), shared.clone(), None);
+                }
+                if result.is_ok() {
+                    exit.store(0, Ordering::Release);
+                }
+                finish_form(weak, shared, result);
+            }
+            Command::Submit(submission) => {
+                let result: Result<(), StartupError> = (|| {
+                    let prepared = args.prepare(Paths {
+                        home: paths.home.clone(),
+                        cwd: paths.cwd.clone(),
+                    })?;
+                    let request = submission.request(&prepared)?;
+                    shared
+                        .jobs
+                        .start(args.clone(), prepared, request, CancelContext::new())?;
+                    Ok(())
+                })();
+                finish_form(weak, shared, result);
+            }
+            Command::JobPage(id, cursor, serial) => {
+                if let Some(job) = shared.jobs.get(id) {
+                    let result = job.page(cursor).await;
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        operation_ui::show_page(&ui, id, serial, result)
+                    });
+                }
+            }
             Command::Page(g, column, start) => {
                 if g != shared.generation.load(Ordering::Acquire) {
                     return;
@@ -431,19 +564,15 @@ impl CommandContext<'_> {
                 {
                     match listing.page(start as u64, 256).await {
                         Ok(page) => {
+                            let now = SystemTime::now();
                             let page = Page {
                                 generation: g,
                                 column,
                                 start,
                                 rows: page
                                     .entries
-                                    .into_iter()
-                                    .map(|e| Row {
-                                        name: e.name().to_string(),
-                                        uri: e.uri(),
-                                        kind: e.kind.as_str().into(),
-                                        namespace: e.id.namespace,
-                                    })
+                                    .iter()
+                                    .map(|entry| Row::from_entry(entry, now))
                                     .collect(),
                             };
                             let s = shared.clone();
@@ -465,61 +594,54 @@ impl CommandContext<'_> {
                 }
             }
             Command::Reconcile(depth) => {
-                if task.is_some() {
+                if reconcile_job.is_some() {
                     return;
                 }
-                let result = (|| -> Result<_, OperationError> {
+                let result = (|| -> Result<_, StartupError> {
                     let browser = browser
                         .as_ref()
                         .ok_or_else(|| input("インデックスを読み込めません"))?;
-                    let target = match browser
-                        .columns
-                        .iter()
-                        .rev()
-                        .find_map(|c| c.selected.clone())
-                    {
-                        Some(entry) => Target::Selected(Box::new(entry)),
+                    let target = match browser.selected() {
+                        Some(entry) => Target::Selected(Box::new(entry.clone())),
                         None => Target::Top,
                     };
-                    let file =
-                        matches!(&target,Target::Selected(e) if e.kind==IndexEntryKind::Object);
-                    let depth = if file || depth.trim().is_empty() {
+                    let exact = matches!(&target, Target::Selected(entry) if entry.kind == IndexEntryKind::Object);
+                    let depth = if exact || depth.trim().is_empty() {
                         None
                     } else {
                         Some(
                             depth
+                                .trim()
                                 .parse::<NonZeroU32>()
                                 .map_err(|_| input("深さには1以上の整数を指定してください"))?,
                         )
                     };
-                    Ok((prepared_clone(&browser.prepared), target, depth))
+                    let prepared = args.prepare(Paths {
+                        home: paths.home.clone(),
+                        cwd: paths.cwd.clone(),
+                    })?;
+                    let cancel = shared
+                        .reconcile_cancel
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_default();
+                    Ok(shared.jobs.start(
+                        args.clone(),
+                        prepared,
+                        Request::Reconcile(target, depth),
+                        cancel,
+                    )?)
                 })();
                 match result {
-                    Ok((prepared, target, depth)) => {
-                        let cancel = shared.operation.lock().unwrap().clone().unwrap_or_default();
-                        *shared.operation.lock().unwrap() = Some(cancel.clone());
-                        let operation_id = shared.operation_id.fetch_add(1, Ordering::AcqRel) + 1;
-                        let observer = Arc::new(Observer {
-                            weak: weak.clone(),
-                            state: Arc::new(Mutex::new(LiveState::default())),
-                            queued: Arc::new(AtomicBool::new(false)),
-                            level: prepared.settings.log_level.value,
-                            shared: shared.clone(),
-                            operation_id,
-                        });
-                        *task = Some(tokio::spawn(operation(
-                            args.clone(),
-                            prepared,
-                            target,
-                            depth,
-                            observer,
-                            cancel,
-                        )));
-                    }
+                    Ok(job) => *reconcile_job = Some(job.id()),
                     Err(e) => {
-                        shared.operation.lock().unwrap().take();
-                        error(weak, e.to_string());
-                        let _ = weak.upgrade_in_event_loop(|ui| ui.set_reconciling(false));
+                        shared.reconcile_cancel.lock().unwrap().take();
+                        error(weak, e.message);
+                        let _ = weak.upgrade_in_event_loop(|ui| {
+                            ui.set_reconciling(false);
+                            ui.set_status("再照合失敗".into());
+                        });
                     }
                 }
             }
@@ -573,24 +695,32 @@ impl CommandContext<'_> {
                             g,
                             sender.clone(),
                             shared.clone(),
+                            None,
                         );
                     }
                     Err(e) => {
                         if let Some(browser) = browser.as_ref()
                             && browser.columns.is_empty()
                         {
-                            snapshot(weak, browser, g, sender.clone(), shared.clone());
+                            snapshot(weak, browser, g, sender.clone(), shared.clone(), None);
                         }
                         error(weak, e.message)
                     }
                 }
             }
             command => {
-                let g = match &command {
+                let (g, reveal) = match &command {
+                    Command::Navigate(g, cursor, keep_rows) => (
+                        *g,
+                        Some(CursorUpdate {
+                            column: cursor.column(),
+                            keep_rows: *keep_rows,
+                        }),
+                    ),
                     Command::Select(g, ..)
                     | Command::Top(g)
                     | Command::Reload(g)
-                    | Command::Sort(g, _) => *g,
+                    | Command::Sort(g, _) => (*g, None),
                     _ => unreachable!(),
                 };
                 if g != shared.generation.load(Ordering::Acquire) {
@@ -625,7 +755,18 @@ impl CommandContext<'_> {
                             })?;
                             browser.select(column, row, control).await?;
                         }
-                        Command::Top(_) => browser.top(),
+                        Command::Navigate(_, cursor, keep_rows) => match cursor {
+                            ui_model::CursorMove::Select { column, row } if keep_rows => {
+                                browser.select_listed_file(column, row, control).await?;
+                            }
+                            ui_model::CursorMove::Select { column, row } => {
+                                browser.select(column, row, control).await?;
+                            }
+                            ui_model::CursorMove::Parent { column } => {
+                                browser.select_parent(column)?;
+                            }
+                        },
+                        Command::Top(_) => browser.top(control).await?,
                         Command::Reload(_) => browser.reload(args, control).await?,
                         Command::Sort(_, sort) => {
                             browser.refresh(None, Some(sort), control).await?
@@ -646,6 +787,7 @@ impl CommandContext<'_> {
                                 g,
                                 sender.clone(),
                                 shared.clone(),
+                                reveal,
                             );
                         }
                         Err(e) => error(weak, e.message),

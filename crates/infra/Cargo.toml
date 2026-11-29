@@ -27,6 +27,7 @@ aws-smithy-runtime-api = "1"
 aws-types = "1"
 bytes = "1"
 http-body = "1"
+percent-encoding = "2"
 base64 = "0.22"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 
