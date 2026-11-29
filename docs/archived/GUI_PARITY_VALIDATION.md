@@ -72,7 +72,7 @@ Docker S3（SeaweedFS 4.53）の専用 prefix に、5 種類の保存クラス�
 - カラム幅の変更、縦スクロール、横スクロール、矢印キーによる10階層の移動を確認した。連続キー入力の試験は初回に試験時間の上限へ達したため、上限を延ばして再実行し、全チェックが成功した。
 - Docker S3 での CLI 再帰移動と 17 MiB のマルチパート移動が成功した。ダウンロード後のバイト列または SHA-256 を比較した。移動の障害試験5ケースで、事前の検査、条件付き書き込みと削除、競合や検証失敗後の元オブジェクトの保持を確認した。 [移動の障害試験](../../tests/s3/move_faults.py)
 - CLI・GUI・コア・アダプターの Rust 試験146件が成功した。3件は既存の明示的な除外。コアの Clippy と最終ソースでの通常版・fixture 版のビルドが成功した。
-- macOS アプリの受入4ケースと署名検証が成功した。通常版の CLI と GUI が fixture 専用の接続引数を拒否することを確認した。新しい CLI は別名で配置し、既存の実行ファイルについて inode・更新時刻・サイズを照合した。 [macOS アプリ](<../../target/apps/Private Archive.app>) · `target/bin/private-archive-mv`
+- macOS アプリの受入4ケースと署名検証が成功した。通常版の CLI と GUI が fixture 専用の接続引数を拒否することを確認した。CLI の配置時には既存の実行ファイルについて inode・更新時刻・サイズを照合した。 [macOS アプリ](<../../target/apps/Private Archive.app>)
 
 ## 詳細のサイズ表示とアップロード先
 
@@ -91,7 +91,7 @@ Docker S3（SeaweedFS 4.53）の専用 prefix に、5 種類の保存クラス�
 - Docker S3 の追加並列試験では、14件の並列アップロードは2回とも成功した。その後の33 MiB オブジェクトの並列サーバー側コピーは、SeaweedFS が内部チャンク転送でタイムアウトし、2回とも HTTP 500 を返した。
 - CLI・GUI・同期コアの Rust テスト62件が成功した。同期コアの進捗テストではファイル行の順序、再試行時の進捗リセット、`mv` のコピーと削除の個別カウントを確認した。
 - 最終版の macOS ウィンドウで、長いパスの完了行でもサイズが右端に表示されることを確認した。
-- macOS アプリの受入4ケースと配置後の署名検証が成功した。通常版の CLI と GUI は試験用接続引数を拒否した。実 AWS への試験接続は0件。配置の前後で既存の `target/bin/private-archive` と `target/bin/private-archive-gui` の inode・更新時刻・サイズを照合した。 [macOS アプリ](<../../target/apps/Private Archive.app>) · `target/bin/private-archive-mv`
+- macOS アプリの受入4ケースと配置後の署名検証が成功した。通常版の CLI と GUI は試験用接続引数を拒否した。実 AWS への試験接続は0件。配置の前後で既存の `target/bin/private-archive` と `target/bin/private-archive-gui` の inode・更新時刻・サイズを照合した。 [macOS アプリ](<../../target/apps/Private Archive.app>)
 
 ## S3 SDK のリアルタイムログ
 
@@ -100,4 +100,4 @@ Docker S3（SeaweedFS 4.53）の専用 prefix に、5 種類の保存クラス�
 - 端末で `cp`、`rm`、`mv`、`restore`、`reconcile` を実行し、S3 の応答が止まっている間に最下行の API 名と URI を確認した。5件を2並列でコピーすると、既存のファイル別進捗と全体バーの下で SDK 呼び出しが切り替わった。削除の承認入力時の描画停止、操作が終わった後の行の消去、リダイレクト時の標準出力も確認した。復元要求では空白・`%`・`+`・`?` を含むキーが URI に再現された。 [端末試験](../../tests/s3/progress_terminal.py)
 - GUI の操作回帰10ケースと Docker S3 の操作試験が成功した。並列ジョブを切り替え、選択したジョブだけの `PutObject` が全体バーの下に表示されることを実ウィンドウで確認した。削除の承認待ちでは、最後に呼んだ `HeadObject` が「直近」として表示された。 [GUI 操作回帰](../../tests/gui/operations_workflow.py) · [Docker S3 操作試験](../../tests/gui/selection_workflow.py)
 - Rust のライブラリ試験10件、CLI の出力・終了契約17件、S3 インデックス試験13件が成功した。
-- macOS アプリの受入4ケースと配置後の署名検証が成功した。通常版の CLI と GUI は試験用接続引数を拒否した。実 AWS への試験接続は0件。配置前後で既存の `private-archive` と `private-archive-gui` の inode・更新時刻・サイズが一致し、実行中のコピーが継続していることを確認した。 [macOS アプリ](<../../target/apps/Private Archive.app>) · `target/bin/private-archive-mv`
+- macOS アプリの受入4ケースと配置後の署名検証が成功した。通常版の CLI と GUI は試験用接続引数を拒否した。実 AWS への試験接続は0件。配置前後で既存の `private-archive` と `private-archive-gui` の inode・更新時刻・サイズが一致し、実行中のコピーが継続していることを確認した。 [macOS アプリ](<../../target/apps/Private Archive.app>)

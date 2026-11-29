@@ -4,11 +4,10 @@ CLI は `cp`、`mv`、`rm`、`restore`、`reconcile`、`ls`、`cfg` を提供す
 
 ## ビルドと起動
 
-配布済みの最新版は `target/bin/private-archive-latest`。以下はプロジェクトルートから実行する。`PRIVATE_ARCHIVE_BIN` で CLI ラッパーが使うバイナリを選べる。
+CLI ラッパーは既定で `target/bin/private-archive` を起動する。別の実行ファイルを使う場合は、`PRIVATE_ARCHIVE_BIN` にその絶対パスを指定する。以下はプロジェクトルートから実行する。
 
 ```bash
-./target/bin/private-archive-latest --help
-export PRIVATE_ARCHIVE_BIN="$PWD/target/bin/private-archive-latest"
+./scripts/private-archive.sh --help
 ./scripts/private-archive.sh cp --help
 ```
 
@@ -197,8 +196,6 @@ private-archive cp ./file s3://cress-archived-data/archive/file --data-class arc
 再帰では`.DS_Store`・`.git/`を含む隠し名も既定で対象となる。除外には設定ignoreまたは`--ignore`を明示する。`--ignore '*.tmp,cache/'`は設定のリスト全体を置換し、`--ignore ''`で解除する。`\,`は文字としてのカンマ、`\\`は文字としてのバックスラッシュ。それ以外のescapeはgitignore記法へ渡す。コピー元と配置先の片方でも該当すればskipする。個々の再帰除外はdebug、直接指定の除外はwarn、実際に確認した除外通知件数はinfoで表示する。ignoreされたsymlinkはskip、それ以外のsymlink/FIFO/socket/deviceはエラー。空ディレクトリ・圧縮・集約・owner保存は行わない。
 
 ## 同じリモートストア内の移動
-
-配布済みの移動対応版は `target/bin/private-archive-latest`。起動スクリプトで AWS プロファイルを選ぶ場合は、`PRIVATE_ARCHIVE_BIN` にこのバイナリの絶対パスを指定する。
 
 ```sh
 private-archive mv s3://example-bucket/archive/old.txt s3://example-bucket/archive/new.txt

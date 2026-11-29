@@ -4,10 +4,9 @@
 
 ## 起動
 
-配布済みの最新版は `target/bin/private-archive-latest` と `target/apps/Private Archive.app`。
+CLI の標準の配置先は `target/bin/private-archive`。macOS アプリは `target/apps/Private Archive.app` から開く。
 
 ```sh
-export PRIVATE_ARCHIVE_BIN="$PWD/target/bin/private-archive-latest"
 ./scripts/private-archive.sh --help
 open 'target/apps/Private Archive.app'
 ```

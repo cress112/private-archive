@@ -1,6 +1,6 @@
 # ビルドと配布物の管理
 
-配布先には最新版の CLI `target/bin/private-archive-latest` と macOS アプリ `target/apps/Private Archive.app` を置く。コンパイル・検証には専用の作業ディレクトリを使う。配布前に稼働中のプロセスが使っている実行ファイルを照合し、更新対象から外す。
+標準の配布先は CLI が `target/bin/private-archive`、macOS アプリが `target/apps/Private Archive.app`。コンパイル・検証には専用の作業ディレクトリを使う。配布前に稼働中のプロセスが使っている実行ファイルを照合し、更新対象から外す。
 
 ```sh
 df -h .
