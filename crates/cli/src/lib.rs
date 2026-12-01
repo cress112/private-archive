@@ -1,7 +1,8 @@
 use archive_config::{ConfigKey, Overrides, Paths, Settings};
-use archive_domain::Location;
+use archive_domain::{CopyAction, CopyMatch, Location};
 use archive_index::{BrowseProjection, BrowseRequest, BrowseTarget, IndexScope, SortSpec};
-use archive_sync::{Selection, parse_ignore_list};
+use archive_infra::S3WriteJobs;
+use archive_sync::{CopyJobs, CopyPreflightJobs, Selection, parse_ignore_list};
 use clap::{Args, Parser, Subcommand};
 use std::{ffi::OsString, path::PathBuf};
 
@@ -231,6 +232,32 @@ pub struct CopyArgs {
         help = "Override copy.retry-count (additional attempts per file, default: 0)"
     )]
     pub retry_count: Option<u32>,
+    #[arg(long = "match", value_parser = ["checksum", "mtime", "mtime-and-checksum"], help = "Override copy.match")]
+    pub copy_match: Option<String>,
+    #[arg(long = "on-same", value_parser = ["overwrite", "skip", "ask"], help = "Override copy.on-same")]
+    pub copy_on_same: Option<String>,
+    #[arg(long = "on-unknown", value_parser = ["overwrite", "skip", "ask"], help = "Handle files that cannot be compared (default: ask)")]
+    pub copy_on_unknown: Option<String>,
+    #[arg(
+        long,
+        visible_alias = "parallel-count",
+        short = 'j',
+        value_name = "N",
+        help = "Concurrent file copies (1–10, default: 2)"
+    )]
+    pub jobs: Option<CopyJobs>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Concurrent preflight checks (1–32, default: 8)"
+    )]
+    pub preflight_jobs: Option<CopyPreflightJobs>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Concurrent S3 writes across files and multipart parts (1–10, default: 4)"
+    )]
+    pub s3_write_jobs: Option<S3WriteJobs>,
 }
 
 pub struct PreparedCopy {
@@ -241,6 +268,9 @@ pub struct PreparedCopy {
     pub settings: Settings,
     pub selection: Selection,
     pub destination: Location,
+    pub jobs: CopyJobs,
+    pub preflight_jobs: CopyPreflightJobs,
+    pub s3_write_jobs: S3WriteJobs,
 }
 
 #[derive(Debug, Args)]
@@ -254,12 +284,19 @@ pub struct MoveArgs {
     pub recursive: bool,
     #[arg(long, value_name = "N", requires = "recursive", value_parser = clap::value_parser!(u32).range(1..))]
     pub recursive_depth: Option<u32>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Concurrent S3 writes for multipart copies (1–10, default: 4)"
+    )]
+    pub s3_write_jobs: Option<S3WriteJobs>,
 }
 
 pub struct PreparedMove {
     pub paths: Paths,
     pub settings: Settings,
     pub request: archive_sync::MoveRequest,
+    pub s3_write_jobs: S3WriteJobs,
     #[cfg(feature = "test-fixtures")]
     pub test_endpoint: Option<String>,
 }
@@ -271,20 +308,35 @@ impl Cli {
             _ => None,
         };
         let paths = Paths::from_env()?;
-        let (data_class, copy_retry_count) = match &self.command {
-            Command::Cp(args) => (args.data_class.clone(), args.retry_count),
-            _ => (None, None),
-        };
+        let mut copy = Overrides::default();
+        if let Command::Cp(args) = &self.command {
+            copy.data_class = args.data_class.clone();
+            copy.copy_retry_count = args.retry_count;
+            copy.copy_match = args
+                .copy_match
+                .as_deref()
+                .map(str::parse::<CopyMatch>)
+                .transpose()?;
+            copy.copy_on_same = args
+                .copy_on_same
+                .as_deref()
+                .map(str::parse::<CopyAction>)
+                .transpose()?;
+            copy.copy_on_unknown = args
+                .copy_on_unknown
+                .as_deref()
+                .map(str::parse::<CopyAction>)
+                .transpose()?;
+        }
         let settings = archive_config::load(
             &paths,
             self.config.as_deref(),
             Overrides {
                 index_location: self.index_location,
-                data_class,
-                copy_retry_count,
                 restore_tier: self.restore_tier,
                 ignore: self.ignore.as_deref().map(parse_ignore_list),
                 log_level: self.log_level,
+                ..copy
             },
         )?;
         let args = match self.command {
@@ -322,6 +374,7 @@ impl Cli {
                     paths,
                     settings,
                     request,
+                    s3_write_jobs: args.s3_write_jobs.unwrap_or_default(),
                     #[cfg(feature = "test-fixtures")]
                     test_endpoint: self.test_endpoint,
                 }));
@@ -514,6 +567,9 @@ impl Cli {
             settings,
             selection,
             destination,
+            jobs: args.jobs.unwrap_or_default(),
+            preflight_jobs: args.preflight_jobs.unwrap_or_default(),
+            s3_write_jobs: args.s3_write_jobs.unwrap_or_default(),
         }))
     }
 }

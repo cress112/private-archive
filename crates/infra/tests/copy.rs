@@ -280,6 +280,9 @@ fn request(source: Location, destination: Location, recursive: bool, cwd: &Path)
         cwd: cwd.into(),
         ignore: vec![],
         retry_count: 0,
+        policy: CopyPolicy::default(),
+        jobs: Default::default(),
+        preflight_jobs: Default::default(),
     }
 }
 

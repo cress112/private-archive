@@ -42,6 +42,16 @@ impl Saver for LocalSaver {
         source: &'a ObjectMetadata,
         cancel: &'a CancelContext,
     ) -> PortFuture<'a, Box<dyn WriteSession>> {
+        self.begin_checked(destination, source, None, cancel)
+    }
+
+    fn begin_checked<'a>(
+        &'a self,
+        destination: &'a Location,
+        source: &'a ObjectMetadata,
+        expected_destination: Option<&'a DestinationObservation>,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, Box<dyn WriteSession>> {
         Box::pin(async move {
             cancel.check("begin")?;
             if source.kind != EntryKind::File {
@@ -63,12 +73,13 @@ impl Saver for LocalSaver {
                 )
                 .at(destination));
             }
-            match self.probe(destination, cancel).await? {
-                DestinationObservation::Existing(meta) if meta.kind != EntryKind::File => {
-                    return Err(unsupported(destination));
-                }
-                _ => {}
+            let current = self.probe(destination, cancel).await?;
+            if let DestinationObservation::Existing(meta) = &current
+                && meta.kind != EntryKind::File
+            {
+                return Err(unsupported(destination));
             }
+            check_destination(destination, expected_destination, &current)?;
             let parent = path
                 .parent()
                 .expect("absolute file has a parent")
@@ -92,6 +103,7 @@ impl Saver for LocalSaver {
             let checksummer = source.checksum.as_ref().and_then(Checksummer::for_expected);
             let mut session = LocalWriteSession {
                 destination: destination.clone(),
+                expected_destination: expected_destination.cloned(),
                 attributes: source.clone(),
                 file: Some(file),
                 temp: Some(temp),
@@ -112,6 +124,33 @@ impl Saver for LocalSaver {
     }
 }
 
+fn check_destination(
+    destination: &Location,
+    expected: Option<&DestinationObservation>,
+    current: &DestinationObservation,
+) -> Result<(), OperationError> {
+    let matches = match (expected, current) {
+        (None, _) | (Some(DestinationObservation::Missing), DestinationObservation::Missing) => {
+            true
+        }
+        (
+            Some(DestinationObservation::Existing(expected)),
+            DestinationObservation::Existing(current),
+        ) => archive_sync::same_copy_revision(expected, current),
+        _ => false,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(OperationError::new(
+            ErrorKind::Io,
+            "cp-destination",
+            "destination changed after preflight",
+        )
+        .at(destination))
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum State {
     Active,
@@ -123,6 +162,7 @@ enum State {
 struct LocalWriteSession {
     attributes: ObjectMetadata,
     destination: Location,
+    expected_destination: Option<DestinationObservation>,
     file: Option<tokio::fs::File>,
     temp: Option<tempfile::TempPath>,
     expected_size: u64,
@@ -249,25 +289,38 @@ impl WriteSession for LocalWriteSession {
             let temp = self.temp.take().expect("active session has a temp path");
             let destination = self.destination.clone();
             let commit_cancel = cancel.clone();
+            let expected = self.expected_destination.take();
             let (result, remaining, notices) = tokio::task::spawn_blocking(move || {
                 let notices = crate::attributes::restore(&file, &attributes, &destination);
                 drop(file);
                 let commit = || -> Result<(), OperationError> {
                     commit_cancel.check("commit")?;
                     let path = local_path(&destination)?;
-                    match std::fs::symlink_metadata(path) {
+                    let current = match std::fs::symlink_metadata(path) {
                         Ok(stat) if !stat.is_file() || stat.is_symlink() => {
-                            Err(unsupported(&destination))
+                            return Err(unsupported(&destination));
                         }
-                        Ok(_) => Ok(()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(e) => Err(OperationError::io("commit", &destination, e)),
-                    }
+                        Ok(stat) => DestinationObservation::Existing(Box::new(metadata(
+                            destination.clone(),
+                            stat,
+                        ))),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            DestinationObservation::Missing
+                        }
+                        Err(e) => return Err(OperationError::io("commit", &destination, e)),
+                    };
+                    check_destination(&destination, expected.as_ref(), &current)
                 };
                 if let Err(error) = commit() {
                     return (Err(error), Some(temp), notices);
                 }
-                match temp.persist(local_path(&destination).unwrap()) {
+                let path = local_path(&destination).unwrap();
+                let result = if matches!(expected, Some(DestinationObservation::Missing)) {
+                    temp.persist_noclobber(path)
+                } else {
+                    temp.persist(path)
+                };
+                match result {
                     Ok(()) => (Ok(()), None, notices),
                     Err(error) => (
                         Err(OperationError::io("commit", &destination, error.error)),

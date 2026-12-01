@@ -1,10 +1,14 @@
 //! Store-independent identifiers, settings values and diagnostics.
+mod copy_policy;
 mod diagnostic;
 mod location;
 mod metadata;
+mod parallelism;
+pub use copy_policy::*;
 pub use diagnostic::*;
 pub use location::*;
 pub use metadata::*;
+pub use parallelism::Parallelism;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::{path::Path, str::FromStr};

@@ -1,5 +1,6 @@
 //! The same bounded part scheduler is used by upload, remote copy, and virtual
 //! capacity tests. Payload construction/SDK calls are supplied by the adapter.
+use crate::S3WriteJobs;
 use archive_domain::*;
 use archive_sync::CancelContext;
 use std::{
@@ -11,16 +12,18 @@ type Completion<T> = Result<Result<T, OperationError>, JoinError>;
 pub(crate) struct PartScheduler<T: Send + 'static> {
     tasks: JoinSet<Result<T, OperationError>>,
     failure: Arc<Mutex<Option<OperationError>>>,
+    limit: S3WriteJobs,
 }
 impl<T: Send + 'static> PartScheduler<T> {
-    pub fn new() -> Self {
+    pub fn new(limit: S3WriteJobs) -> Self {
         Self {
             tasks: JoinSet::new(),
             failure: Arc::new(Mutex::new(None)),
+            limit,
         }
     }
-    pub fn len(&self) -> usize {
-        self.tasks.len()
+    pub fn has_capacity(&self) -> bool {
+        self.tasks.len() < self.limit.get()
     }
     pub fn is_empty(&self) -> bool {
         self.tasks.is_empty()
@@ -47,8 +50,8 @@ impl<T: Send + 'static> PartScheduler<T> {
     ) -> Result<Vec<Completion<T>>, OperationError> {
         cancel.check("part-scheduler")?;
         self.check()?;
-        let mut completed = Vec::with_capacity(4);
-        while self.tasks.len() >= 4 {
+        let mut completed = Vec::new();
+        while !self.has_capacity() {
             let result = tokio::select! {biased;_ =cancel.cancelled()=>{cancel.check("part-scheduler")?;unreachable!()},result=self.tasks.join_next()=>result.expect("scheduled parts")};
             match &result {
                 Ok(Ok(_)) => {}
@@ -160,7 +163,7 @@ mod tests {
                     let cancel = CancelContext::new();
                     let ledger = Arc::new(Ledger::default());
                     let assembly = Token::new(&ledger);
-                    let mut scheduler = PartScheduler::new();
+                    let mut scheduler = PartScheduler::new(S3WriteJobs::default());
                     let mut count = 0;
                     let mut total = 0_u64;
                     let mut next = 1;
@@ -207,7 +210,7 @@ mod tests {
                                     )
                                 })??);
                             }
-                            assert!(scheduler.len() <= 4);
+                            assert!(scheduler.tasks.len() <= 4);
                             next = number + 1;
                         }
                         while let Some(result) = scheduler.join_next().await {

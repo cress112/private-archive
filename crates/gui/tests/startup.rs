@@ -35,6 +35,14 @@ fn shared_settings_preserve_all_origins_and_runtime_overrides_without_saving() {
     assert_eq!(file.settings.restore_tier.value, RestoreTier::Standard);
     assert_eq!(file.settings.ignore.value, ["folder/**"]);
     assert_eq!(file.settings.log_level.value, LogLevel::Warn);
+    assert_eq!(
+        (
+            file.copy_jobs.get(),
+            file.preflight_jobs.get(),
+            file.s3_write_jobs.get()
+        ),
+        (2, 8, 4)
+    );
     let runtime = prepared(
         root,
         &[
@@ -46,6 +54,12 @@ fn shared_settings_preserve_all_origins_and_runtime_overrides_without_saving() {
             "standard",
             "--retry-count",
             "0",
+            "--copy-jobs",
+            "3",
+            "--preflight-jobs",
+            "32",
+            "--s3-write-jobs",
+            "10",
             "--restore-tier",
             "Bulk",
             "--ignore",
@@ -62,6 +76,14 @@ fn shared_settings_preserve_all_origins_and_runtime_overrides_without_saving() {
     assert_eq!(runtime.settings.data_class.value, DataClass::Standard);
     assert_eq!(runtime.settings.copy_retry_count.value, 0);
     assert_eq!(runtime.settings.copy_retry_count.origin, Origin::Runtime);
+    assert_eq!(
+        (
+            runtime.copy_jobs.get(),
+            runtime.preflight_jobs.get(),
+            runtime.s3_write_jobs.get()
+        ),
+        (3, 32, 10)
+    );
     assert_eq!(runtime.settings.restore_tier.value, RestoreTier::Bulk);
     assert!(runtime.settings.ignore.value.is_empty());
     assert_eq!(runtime.settings.log_level.value, LogLevel::Trace);
@@ -100,6 +122,10 @@ fn help_and_invalid_arguments_do_not_need_home_or_a_window() {
         "--index-location",
         "--data-class",
         "--retry-count",
+        "--copy-jobs",
+        "--preflight-jobs",
+        "--s3-write-jobs",
+        "--operation-jobs",
         "--restore-tier",
         "--ignore",
         "--log-level",
@@ -121,6 +147,27 @@ fn help_and_invalid_arguments_do_not_need_home_or_a_window() {
     for invalid in ["-1", "4294967296"] {
         assert_eq!(
             GuiArgs::try_parse_from(["gui", "--retry-count", invalid])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+    }
+    assert_eq!(
+        GuiArgs::try_parse_from(["gui", "--operation-jobs", "4"])
+            .unwrap()
+            .operation_jobs
+            .unwrap()
+            .get(),
+        4
+    );
+    for (flag, invalid) in [
+        ("--copy-jobs", "0"),
+        ("--preflight-jobs", "33"),
+        ("--s3-write-jobs", "11"),
+        ("--operation-jobs", "5"),
+    ] {
+        assert_eq!(
+            GuiArgs::try_parse_from(["gui", flag, invalid])
                 .unwrap_err()
                 .exit_code(),
             2

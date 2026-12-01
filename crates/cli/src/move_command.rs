@@ -29,6 +29,7 @@ async fn run(
     };
     #[cfg(not(feature = "test-fixtures"))]
     let store = S3Store::from_env(cancel).await?;
+    let store = store.with_write_jobs(prepared.s3_write_jobs);
     prepared.request.protected = protected_index(&prepared.settings, &store);
     let location = &prepared.settings.index_location.value;
     let mut plan = DiskObjects::new().await?;

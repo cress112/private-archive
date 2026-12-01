@@ -1,6 +1,7 @@
 use super::{local_path, lstat_path, metadata, unsupported, worker_error};
 use archive_domain::{
-    EntryKind, ErrorKind, Location, ObjectMetadata, OperationError, Warning, WarningCategory,
+    Checksum, EntryKind, ErrorKind, Location, ObjectMetadata, OperationError, Warning,
+    WarningCategory,
 };
 use archive_sync::{
     CancelContext, EntryCursor, EnumerationItem, IgnoreFilter, LOCAL_BUFFER_BYTES, Loader,
@@ -24,6 +25,58 @@ impl Loader for LocalLoader {
                 .map_err(|e| OperationError::io("stat", location, e))?;
             cancel.check("stat")?;
             Ok(metadata(location.clone(), stat))
+        })
+    }
+
+    fn checksum<'a>(
+        &'a self,
+        expected_file: &'a ObjectMetadata,
+        expected_checksum: &'a Checksum,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt;
+            let Some(mut checksum) = crate::checksum::Checksummer::for_expected(expected_checksum)
+            else {
+                return Ok(None);
+            };
+            let location = &expected_file.location;
+            let changed = || {
+                OperationError::new(
+                    ErrorKind::Io,
+                    "cp-compare",
+                    "local file changed during comparison",
+                )
+                .at(location)
+            };
+            let mut opened = self.open(location, cancel).await?;
+            if !archive_sync::same_copy_revision(expected_file, &opened.metadata) {
+                return Err(changed());
+            }
+            let mut buffer = vec![0; LOCAL_BUFFER_BYTES];
+            let mut size = 0u64;
+            loop {
+                let n = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return cancel.check("cp-compare").map(|()| None),
+                    n = opened.body.read(&mut buffer) => n.map_err(|e| OperationError::io("cp-compare", location, e))?,
+                };
+                if n == 0 {
+                    break;
+                }
+                size += n as u64;
+                if expected_file.size.is_some_and(|expected| size > expected) {
+                    return Err(changed());
+                }
+                checksum.update(&buffer[..n]);
+            }
+            let current = self.stat(location, cancel).await?;
+            if expected_file.size != Some(size)
+                || !archive_sync::same_copy_revision(expected_file, &current)
+            {
+                return Err(changed());
+            }
+            Ok(Some(checksum.finish()))
         })
     }
 

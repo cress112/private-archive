@@ -22,6 +22,8 @@ location = "~/.private-archive/index.db"
 [copy]
 data-class = "standard"
 retry-count = 0
+match = "checksum"
+on-same = "skip"
 [restore]
 tier = "Bulk"
 [logging]
@@ -40,13 +42,15 @@ private-archive cfg set logging.level warn
 private-archive cfg set index.location 's3://cress-archived-data/index.db'
 private-archive cfg set copy.data-class archived
 private-archive cfg set copy.retry-count 3
+private-archive cfg set copy.match mtime-and-checksum
+private-archive cfg set copy.on-same ask
 private-archive cfg set restore.tier Bulk
 private-archive cfg set ignore '.DS_Store,*.tmp,a\,b'
 private-archive cfg unset logging.level
 private-archive --log-level debug cfg
 ```
 
-`cfg`は全5項目の有効値と出所（built-in/config-file/runtime）を表示する。`get`は1項目の値だけをTOMLの値表記で出すため、文字列は引用符付き、ignoreは配列となる。JSON出力ではない。読み取りで設定ファイル・インデックスを作成しない。
+`cfg`は各項目の有効値と出所（built-in/config-file/runtime）を表示する。`get`は1項目の値だけをTOMLの値表記で出すため、文字列は引用符付き、ignoreは配列となる。JSON出力ではない。読み取りで設定ファイル・インデックスを作成しない。
 
 `init`は既定値をコメントで示したTOMLを作り、既存ファイルは上書きしない。`set`と`unset`は作成済みのファイルだけを編集する。保存先は`--config PATH`で選び、設定内の相対indexパスはそのファイルの親を基準にする。実行時上書きは保存しない。`unset`は明示値を取り除くので、実行時上書きがなければ組み込み値へ戻る。
 
@@ -189,11 +193,50 @@ private-archive cp s3://cress-archived-data/archive/ s3://cress-archived-data/se
 private-archive cp ./file s3://cress-archived-data/archive/file --data-class archived
 ```
 
-`standard` が既定。`archived` は S3 Deep Archive で、復元要求は `restore` で実行する。復元前・復元中のオブジェクトを取得・コピーしようとするとエラーになる。
+`standard` が既定。`archived` は S3 Deep Archive で、復元要求は `restore` で実行する。実際に転送するコピー元が復元前・復元中なら、本文転送前にエラーとなる。スキップ確定済みのオブジェクトは復元不要。
 
 再帰は指定ディレクトリ/prefixの中身を配置し、元のディレクトリ名を余分に追加しない。深さの直下は1。`--recursive-depth`は`--recursive`と併用し、0は入力エラー。非再帰のS3宛先がbucket root/末尾slashなら元basenameを追加する。
 
 再帰では`.DS_Store`・`.git/`を含む隠し名も既定で対象となる。除外には設定ignoreまたは`--ignore`を明示する。`--ignore '*.tmp,cache/'`は設定のリスト全体を置換し、`--ignore ''`で解除する。`\,`は文字としてのカンマ、`\\`は文字としてのバックスラッシュ。それ以外のescapeはgitignore記法へ渡す。コピー元と配置先の片方でも該当すればskipする。個々の再帰除外はdebug、直接指定の除外はwarn、実際に確認した除外通知件数はinfoで表示する。ignoreされたsymlinkはskip、それ以外のsymlink/FIFO/socket/deviceはエラー。空ディレクトリ・圧縮・集約・owner保存は行わない。
+
+### 同じ宛先がある場合
+
+宛先が存在しなければ新規コピーする。宛先のサイズや選択した比較値が異なれば上書きする。宛先パスとサイズが一致するファイルでは、共有 TOML の `copy.match` と `copy.on-same` を適用する。
+
+| TOML | 実行時引数 | 選択肢 | 既定 |
+| --- | --- | --- | --- |
+| `copy.match` | `--match` | `checksum`、`mtime`、`mtime-and-checksum` | `checksum` |
+| `copy.on-same` | `--on-same` | `skip`、`overwrite`、`ask` | `skip` |
+
+チェックサムは、同じ方式のファイル全体の値を比較する。ローカルは本文を読み、S3 は `HEAD` の値を使う。S3 の本文取得・復元は比較のためには行わない。日時は元ファイルの更新日時を記録精度のまま比較する。両方を指定した場合、片方でも不一致なら変更ありとなり、比較できない値だけが残った場合は判定不能となる。保存クラスのみを変えるには上書きも明示する。
+
+`ask` の対象と判定不能は、事前照会後・本文転送前にパスと理由を標準エラー出力へ一覧表示する。端末で `overwrite` または `skip` と入力すると、一覧の全件に適用する。他の入力、EOF、または入力端末のない実行は転送前に終了1。判定不能の扱いは実行時の `--on-unknown skip|overwrite|ask` で指定でき、既定は `ask`。判定不能のない実行では入力端末は不要。
+
+```sh
+private-archive cp ./photos/ s3://example-bucket/photos/ --recursive
+private-archive cp ./photos/ s3://example-bucket/photos/ --recursive --on-unknown skip
+private-archive cp ./photos/ s3://example-bucket/photos/ --recursive --on-same overwrite --on-unknown overwrite
+```
+
+3行目は同一判定を省き、従来の上書き動作を明示する。その他の動作では事前照会で確認した書き込み条件を適用し、変更を検出した宛先は競合として報告する。S3 の条件は ETag または宛先の不存在。ローカルは保存直前に再確認し、新規作成時は既存ファイルへの置換を防ぐ。
+
+転送計画の件数にはスキップを含めず、既存のコピー成功行は標準出力に出す。スキップ件数は同一・判定不能を区別して標準エラー出力に出す。全件スキップは終了0。対象なし・全件 `ignore` は終了1。
+
+### 並列度の指定
+
+`cp` の並列度は実行時引数で指定する。
+
+```sh
+private-archive cp ./directory/ s3://example-bucket/archive/ --recursive --jobs 3
+```
+
+| 引数 | 対象 | 既定値 | 範囲 |
+| --- | --- | ---: | ---: |
+| `--jobs`（`-j`、`--parallel-count`） | 同時に転送するファイル | 2 | 1〜10 |
+| `--preflight-jobs` | コピー元・宛先の事前照会を並行する対象数 | 8 | 1〜32 |
+| `--s3-write-jobs` | 操作全体で同時に処理する S3 の PUT・サーバー側コピー・パート転送 | 4 | 1〜10 |
+
+値は TOML や `cfg` の設定項目に含まれない。各枠は独立しており、`--jobs 1` でも事前照会やマルチパートはそれぞれの枠で進む。元と宛先のプレフィックスが同じバケット内で重なるコピーは、安全のため事前照会とファイル転送を1件ずつ実行する。大きいファイルをアップロードするときは、1パート16 MiBに加えてファイルごとの組み立て用バッファも使う。
 
 ## 同じリモートストア内の移動
 
@@ -208,6 +251,8 @@ private-archive mv s3://example-bucket/archive/old/ s3://example-bucket/archive/
 
 マルチパート移動は既存の `cp` と同じ属性転送を使う。元のファイル日時・作成時刻・モードを引き継ぐ。任意の S3 メタデータやタグには引き継ぎの制約がある。
 
+`mv --s3-write-jobs N` でマルチパートコピーの並列枠を指定する。既定は4、範囲は1〜10。ファイル単位のコピーと移動元の削除は、それぞれ従来どおり順に行う。
+
 ## 成否・途中失敗・取消
 
 `cp`、`rm`、`mv` の端末表示では、進行中のファイルを1件1行で表示する。確認済みの結果はその行で `copy ... (12.33KB 12334bytes)` などの結果表示に切り替わる。全体バーの `progress: 12/40 [###-------]` は、処理計画に含まれるオブジェクトの完了件数を示す。`mv` はコピー済みの件数を併記し、全体バーは元の削除が確認された時点で進む。
@@ -217,10 +262,10 @@ private-archive mv s3://example-bucket/archive/old/ s3://example-bucket/archive/
 進捗は標準エラー出力が端末で INFO ログを許す場合に表示する。削除の入力待ちは再描画を止める。標準出力をファイルやパイプに向けた場合は従来の結果形式を使う。表示領域が足りない場合、完了した行をスクロールバックに送り、実行中の行と全体バーを表示する。
 
 - 全コピー元と対応する宛先を事前照会し、独立したdisk manifestをsealしてから本文転送する。後半の照会・衝突・manifest保存の失敗では本文転送0回。
-- 事前照会は最大8件、本文転送は最大2ファイルまで並行に進める。S3へのPUT・CopyObject・パート送信は1操作あたり合計最大4リクエスト。同じバケット内でコピー元と宛先のprefixが重なる場合は、既存の列挙順で1件ずつ処理する。
+- 事前照会、本文転送、S3 への書き込みには、それぞれ実行時の並列枠を適用する。 [並列度の指定](#並列度の指定)
 - `copy.retry-count` の既定は `0`。`cp --retry-count N` はその実行だけ設定を上書きする。タイムアウト・接続断・一時的なS3エラーに対し、各ファイルで事前照会と転送を合わせて最大 `N` 回、1秒、2秒、4秒と待って再試行する。転送はそのファイルの先頭からやり直す。権限エラー、入力エラー、一覧取得の失敗は即時に返す。
 - 明示的な `ExpiredToken` への認証更新とS3要求の1回の再送は、`--retry-count` の回数に含まない。
-- リトライ対象外の失敗や回数を使い切った失敗で新規処理を止める。直前のS3書き込みの成否が不明な場合、有効にしたリトライによって同じキーへの書き込みが再発行される。S3のバージョニングが有効なら追加バージョンが作られることがある。
+- リトライ対象外の失敗や回数を使い切った失敗で新規処理を止める。直前のS3書き込みの成否が不明な場合、有効にしたリトライによって同じキーへの書き込みが再発行される。元の条件と宛先が照合できなければ競合となり、以前の応答が不明だった経緯を報告する。従来の無条件上書きを選び、S3のバージョニングが有効なら、追加バージョンが作られることがある。
 - downloadは同じディレクトリの一時ファイルでサイズ・EOF・可能なchecksumを検証してから置換する。元のmtime/creation/permissionsはbest effort。取得不能・OS非対応・復元失敗はwarningとし、本文成功を覆さない。
 - インデックスは実データの写し。破損・利用不能・反映失敗をwarningにしてコピーを続行し、破損ファイルを空に置換しない。インデックスだけで転送の実行判断をしない。写しを作り直す場合は、以下のように新しい保存先を明示して再照合する。
 - 成功ごとに元URI・宛先URI・bytesをstdoutへ1行出力する。診断と完了件数の進捗はstderr。途中失敗でも確定成功の表示・index反映を試みる。

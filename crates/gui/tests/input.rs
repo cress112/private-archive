@@ -18,6 +18,10 @@ fn prepared(root: &Path) -> PreparedGui {
         "*.tmp",
         "--retry-count",
         "3",
+        "--copy-jobs",
+        "3",
+        "--preflight-jobs",
+        "6",
         "--restore-tier",
         "Standard",
     ])
@@ -54,6 +58,7 @@ fn copy_directions_keep_os_path_bytes_and_opaque_s3_keys() {
     );
     assert_eq!(upload.ignore, ["*.tmp"]);
     assert_eq!(upload.retry_count, 3);
+    assert_eq!((upload.jobs.get(), upload.preflight_jobs.get()), (3, 6));
     assert!(
         matches!(upload.protected, Some(id) if id.key == "index.db" && id.namespace == "fixture")
     );

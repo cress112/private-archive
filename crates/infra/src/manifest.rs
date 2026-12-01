@@ -383,6 +383,18 @@ impl PlanStore for DiskPlan {
     }).await
         })
     }
+    fn rewind(&mut self) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            self.call(|w| {
+                if !w.sealed {
+                    return Err(error("manifest must be sealed before rewinding"));
+                }
+                w.cursor = 0;
+                Ok(())
+            })
+            .await
+        })
+    }
     fn discard<'a>(&'a mut self) -> PortFuture<'a, ()> {
         Box::pin(async move {
             if self.sender.is_none() {

@@ -124,7 +124,10 @@ fn run(args: GuiArgs) -> Result<u8, Box<dyn std::error::Error>> {
         .renderer_name("software".into())
         .select()?;
     let ui = AppWindow::new()?;
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared {
+        jobs: Jobs::with_limit(args.operation_jobs.unwrap_or_default()),
+        ..Shared::default()
+    });
     let exit = Arc::new(AtomicU8::new(0));
     let (sender, receiver) = mpsc::channel(32);
     let state = Rc::new(UiState {

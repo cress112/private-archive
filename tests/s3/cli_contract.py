@@ -85,7 +85,7 @@ def main():
         for level in ['error', 'warn', 'info', 'debug', 'trace']:
             state.seen.clear()
             result = faults.run(binary, endpoint, work,
-                ['--log-level', level, 'cp', str(tree), 's3://bucket/logs', '-r'], 0)
+                ['--log-level', level, 'cp', str(tree), 's3://bucket/logs', '-r', '--on-unknown', 'overwrite'], 0)
             outputs.append(sorted(result.stdout.splitlines()))
             assert len(outputs[-1]) == 3
             assert (b'ignore: 1 observed exclusions' in result.stderr) == (level in ['info', 'debug', 'trace'])
@@ -106,9 +106,9 @@ def main():
         passed.append('cp direct/all-root ignored and empty remote scope exit1 with no transfer and actual exclusion counts')
 
         faults.run(binary, endpoint, work, ['cfg', 'set', 'logging.level', 'warn'], 0)
-        result = faults.run(binary, endpoint, work, ['cp', str(tree), 's3://bucket/logs', '-r'], 0)
+        result = faults.run(binary, endpoint, work, ['cp', str(tree), 's3://bucket/logs', '-r', '--on-unknown', 'overwrite'], 0)
         assert b'ignore:' not in result.stderr and b'skip.tmp' not in result.stderr
-        result = faults.run(binary, endpoint, work, ['--log-level', 'debug', 'cp', str(tree), 's3://bucket/logs', '-r'], 0)
+        result = faults.run(binary, endpoint, work, ['--log-level', 'debug', 'cp', str(tree), 's3://bucket/logs', '-r', '--on-unknown', 'overwrite'], 0)
         assert b'ignore: 1 observed exclusions' in result.stderr and b'skip.tmp' in result.stderr
         passed.append('saved logging.level applies and runtime override changes only diagnostics')
 

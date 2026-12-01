@@ -13,7 +13,8 @@ mod progress;
 mod tests;
 mod upload;
 use archive_domain::{
-    DataClass, ErrorKind, Location, ObjectId, OperationError, OperationState, RemoteScheme,
+    DataClass, ErrorKind, Location, ObjectId, OperationError, OperationState, Parallelism,
+    RemoteScheme,
 };
 use archive_sync::CancelContext;
 #[cfg(feature = "test-fixtures")]
@@ -34,7 +35,7 @@ pub use upload::{S3Saver, UploadPlan};
 
 pub(super) const API_TIMEOUT: Duration = Duration::from_secs(900);
 pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const TRANSFER_REQUEST_LIMIT: usize = 4;
+pub type S3WriteJobs = Parallelism<4, 10>;
 
 /// SDK clients never cross this adapter boundary. Construct only for an explicit
 /// remote operation; local browsing must not construct/resolve cloud credentials.
@@ -43,6 +44,7 @@ pub struct S3Store {
     client: Client,
     credentials: Arc<S3Credentials>,
     namespace: String,
+    write_jobs: S3WriteJobs,
     transfer_slots: Arc<Semaphore>,
 }
 
@@ -101,6 +103,14 @@ async fn standard_sdk_config(
 }
 
 impl S3Store {
+    pub fn with_write_jobs(mut self, jobs: S3WriteJobs) -> Self {
+        if self.write_jobs != jobs {
+            self.write_jobs = jobs;
+            self.transfer_slots = Arc::new(Semaphore::new(jobs.get()));
+        }
+        self
+    }
+
     pub fn index_files(
         &self,
         location: &Location,
@@ -139,11 +149,13 @@ impl S3Store {
                 .response_checksum_validation(ResponseChecksumValidation::WhenSupported)
                 .build(),
         );
+        let write_jobs = S3WriteJobs::default();
         Ok(Self {
             client,
             credentials: Arc::new(S3Credentials::new(provider)),
             namespace: "aws".into(),
-            transfer_slots: Arc::new(Semaphore::new(TRANSFER_REQUEST_LIMIT)),
+            write_jobs,
+            transfer_slots: Arc::new(Semaphore::new(write_jobs.get())),
         })
     }
 
@@ -299,11 +311,13 @@ impl S3Store {
         .request_checksum_calculation(RequestChecksumCalculation::WhenSupported)
         .response_checksum_validation(ResponseChecksumValidation::WhenSupported)
         .build();
+        let write_jobs = S3WriteJobs::default();
         Ok(Self {
             client: Client::from_conf(config),
             credentials: Arc::new(S3Credentials::new(provider)),
             namespace,
-            transfer_slots: Arc::new(Semaphore::new(TRANSFER_REQUEST_LIMIT)),
+            write_jobs,
+            transfer_slots: Arc::new(Semaphore::new(write_jobs.get())),
         })
     }
 
@@ -338,6 +352,49 @@ pub(super) async fn read_request<T>(
     }
 }
 
+#[derive(Default)]
+struct WriteConditions {
+    if_match: Option<String>,
+    if_none_match: Option<String>,
+}
+
+impl WriteConditions {
+    fn new(
+        observation: Option<&archive_sync::DestinationObservation>,
+    ) -> Result<Self, OperationError> {
+        use archive_sync::DestinationObservation;
+        match observation {
+            None => Ok(Self::default()),
+            Some(DestinationObservation::Missing) => Ok(Self::absent()),
+            Some(DestinationObservation::Existing(metadata)) => Ok(Self {
+                if_match: Some(Self::etag(metadata)?),
+                if_none_match: None,
+            }),
+        }
+    }
+    fn absent() -> Self {
+        Self {
+            if_match: None,
+            if_none_match: Some("*".into()),
+        }
+    }
+    fn etag(metadata: &archive_domain::ObjectMetadata) -> Result<String, OperationError> {
+        metadata
+            .version_token
+            .as_ref()
+            .filter(|value| !value.is_empty() && value.as_str() != "*")
+            .cloned()
+            .ok_or_else(|| {
+                OperationError::new(
+                    ErrorKind::Integrity,
+                    "cp-precondition",
+                    "S3 object has no usable ETag",
+                )
+                .at(&metadata.location)
+            })
+    }
+}
+
 pub(super) fn sdk_error<E>(
     stage: &'static str,
     location: &Location,
@@ -351,9 +408,16 @@ where
     let status = error.raw_response().map(|r| r.status().as_u16());
     let service = error.as_service_error();
     let code = service.and_then(|e| e.code()).map(str::to_owned);
+    let precondition = mutation
+        && matches!(
+            stage,
+            "s3-put" | "s3-complete" | "s3-copy" | "s3-copy-complete" | "s3-copy-part"
+        )
+        && matches!(status, Some(409 | 412));
     let kind = match status {
         Some(404) => ErrorKind::NotFound,
         Some(401 | 403) => ErrorKind::Permission,
+        _ if precondition => ErrorKind::Io,
         Some(500..=599) => ErrorKind::Unavailable,
         _ if matches!(code.as_deref(), Some("BadDigest" | "InvalidDigest")) => ErrorKind::Integrity,
         _ if matches!(error, SdkError::ConstructionFailure(_)) => ErrorKind::Input,
@@ -362,14 +426,20 @@ where
     let mut result = OperationError::new(
         kind,
         stage,
-        match service.and_then(|e| e.message()) {
-            Some(message) => safe_message(message),
-            None => match &error {
-                SdkError::TimeoutError(_) => "SDK request timed out".into(),
-                SdkError::DispatchFailure(_) => "SDK connection or transport failed".into(),
-                SdkError::ConstructionFailure(_) => "SDK request could not be constructed".into(),
-                _ => "SDK response could not be validated or parsed".into(),
-            },
+        if precondition {
+            "S3 write precondition failed because an object changed after preflight".into()
+        } else {
+            match service.and_then(|e| e.message()) {
+                Some(message) => safe_message(message),
+                None => match &error {
+                    SdkError::TimeoutError(_) => "SDK request timed out".into(),
+                    SdkError::DispatchFailure(_) => "SDK connection or transport failed".into(),
+                    SdkError::ConstructionFailure(_) => {
+                        "SDK request could not be constructed".into()
+                    }
+                    _ => "SDK response could not be validated or parsed".into(),
+                },
+            }
         },
     );
     result.context.retryable = kind == ErrorKind::Unavailable

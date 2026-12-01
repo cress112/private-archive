@@ -357,7 +357,116 @@ impl WarningSink for Console {
         })
     }
 }
+async fn read_confirmation(
+    cancel: &CancelContext,
+    stage: &'static str,
+) -> Result<Option<Vec<u8>>, OperationError> {
+    let fd = Descriptor::duplicate(0).map_err(output_error)?;
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fd.flags | libc::O_NONBLOCK) } < 0 {
+        return Err(output_error(io::Error::last_os_error()));
+    }
+    let fd = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
+        .map_err(|e| output_error(e.into()))?;
+    let mut answer = Vec::with_capacity(10);
+    loop {
+        let mut ready = tokio::select! {
+            _=cancel.cancelled()=>{cancel.check(stage)?;unreachable!()},
+            result=fd.readable()=>result.map_err(output_error)?,
+        };
+        match ready.try_io(|fd| {
+            let mut byte = [0u8; 1];
+            let n = unsafe { libc::read(fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok((n, byte[0]))
+            }
+        }) {
+            Ok(Ok((0, _))) => return Ok(None),
+            Ok(Ok((_, b'\n' | b'\r'))) => return Ok(Some(answer)),
+            Ok(Ok((_, byte))) => {
+                // Consume exactly one complete line even when invalid,
+                // keeping a bounded prefix instead of a growing input.
+                if answer.len() < 10 {
+                    answer.push(byte);
+                }
+            }
+            Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(e)) => return Err(output_error(e)),
+            Err(_) => continue,
+        }
+    }
+}
+
 impl OperationObserver for Console {
+    fn copy_candidate<'a>(
+        &'a self,
+        source: &'a Location,
+        destination: &'a Location,
+        reason: CopyReason,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let _pause = self.pause_progress();
+            let reason = match reason {
+                CopyReason::Same => "same file",
+                CopyReason::MtimeUnavailable => "original modification time unavailable",
+                CopyReason::ChecksumUnavailable => "comparable whole-file checksum unavailable",
+            };
+            self.diagnostic_line(&format!(
+                "copy confirmation: {:?} -> {:?} ({reason})",
+                source.display(),
+                destination.display()
+            ))
+            .await
+        })
+    }
+
+    fn confirm_copy<'a>(
+        &'a self,
+        summary: CopyConfirmation,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, bool> {
+        Box::pin(async move {
+            let _pause = self.pause_progress();
+            let totals = format!("{} same, {} unknown", summary.same, summary.unknown);
+            if !io::stdin().is_terminal() {
+                return Err(OperationError::new(
+                    ErrorKind::Io,
+                    "cp-confirm",
+                    format!(
+                        "confirmation required ({totals}); use --on-same and --on-unknown to specify skip or overwrite for a non-interactive copy"
+                    ),
+                ));
+            }
+            self.diagnostic_line(&format!(
+                "Copy confirmation ({totals}). Type overwrite or skip to apply to all listed files:"
+            ))
+            .await?;
+            match read_confirmation(cancel, "cp-confirm").await?.as_deref() {
+                Some(b"overwrite") => Ok(true),
+                Some(b"skip") => Ok(false),
+                _ => Err(OperationError::new(
+                    ErrorKind::Io,
+                    "cp-confirm",
+                    "copy cancelled before transfer: expected overwrite or skip",
+                )),
+            }
+        })
+    }
+
+    fn copy_skips(&self, skips: CopySkips) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            if skips.same != 0 || skips.unknown != 0 {
+                self.diagnostic_line(&format!(
+                    "copy skipped: {} same, {} unknown",
+                    skips.same, skips.unknown
+                ))
+                .await?;
+            }
+            Ok(())
+        })
+    }
+
     fn ignored<'a>(&'a self, warning: Warning, direct: bool) -> PortFuture<'a, ()> {
         Box::pin(async move {
             self.log(
@@ -482,43 +591,7 @@ impl RemoveObserver for Console {
                 _=cancel.cancelled()=>{cancel.check("rm-confirm")?;unreachable!()},
                 result=self.diagnostic_line(&prompt)=>result?,
             }
-            let fd = Descriptor::duplicate(0).map_err(output_error)?;
-            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fd.flags | libc::O_NONBLOCK) }
-                < 0
-            {
-                return Err(output_error(io::Error::last_os_error()));
-            }
-            let fd = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
-                .map_err(|e| output_error(e.into()))?;
-            let mut answer = Vec::with_capacity(4);
-            loop {
-                let mut ready = tokio::select! {
-                    _=cancel.cancelled()=>{cancel.check("rm-confirm")?;unreachable!()},
-                    result=fd.readable()=>result.map_err(output_error)?,
-                };
-                match ready.try_io(|fd| {
-                    let mut byte = [0u8; 1];
-                    let n = unsafe { libc::read(fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
-                    if n < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok((n, byte[0]))
-                    }
-                }) {
-                    Ok(Ok((0, _))) => return Ok(false),
-                    Ok(Ok((_, b'\n' | b'\r'))) => return Ok(answer == b"yes"),
-                    Ok(Ok((_, byte))) => {
-                        // Consume exactly one complete line even when invalid,
-                        // keeping a bounded prefix instead of a growing input.
-                        if answer.len() < 4 {
-                            answer.push(byte);
-                        }
-                    }
-                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Ok(Err(e)) => return Err(output_error(e)),
-                    Err(_) => continue,
-                }
-            }
+            Ok(read_confirmation(cancel, "rm-confirm").await?.as_deref() == Some(b"yes"))
         })
     }
     fn removed<'a>(&'a self, location: Location) -> PortFuture<'a, ()> {

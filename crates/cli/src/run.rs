@@ -57,6 +57,7 @@ async fn transfer(
     };
     #[cfg(not(feature = "test-fixtures"))]
     let store = S3Store::from_env(cancel).await?;
+    let store = store.with_write_jobs(prepared.s3_write_jobs);
     let opened = ManagedIndex::open(
         &prepared.home,
         &prepared.settings.index_location.value,
@@ -97,6 +98,9 @@ async fn transfer(
         cwd: prepared.cwd.clone(),
         ignore: prepared.settings.ignore.value.clone(),
         retry_count: prepared.settings.copy_retry_count.value,
+        policy: prepared.settings.copy_policy(),
+        jobs: prepared.jobs,
+        preflight_jobs: prepared.preflight_jobs,
     };
     let mut plan = match DiskPlan::new().await {
         Ok(plan) => plan,

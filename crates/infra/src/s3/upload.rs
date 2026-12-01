@@ -75,6 +75,16 @@ impl Saver for S3Saver {
         source: &'a ObjectMetadata,
         cancel: &'a CancelContext,
     ) -> PortFuture<'a, Box<dyn WriteSession>> {
+        self.begin_checked(destination, source, None, cancel)
+    }
+
+    fn begin_checked<'a>(
+        &'a self,
+        destination: &'a Location,
+        source: &'a ObjectMetadata,
+        expected_destination: Option<&'a DestinationObservation>,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, Box<dyn WriteSession>> {
         Box::pin(async move {
             let id = self.store.id(destination, true)?;
             cancel.check("s3-begin")?;
@@ -88,6 +98,7 @@ impl Saver for S3Saver {
             let plan = UploadPlan::new(source.size.ok_or_else(|| {
                 OperationError::new(ErrorKind::Input, "s3-begin", "source size is required")
             })?)?;
+            let conditions = super::WriteConditions::new(expected_destination)?;
             let attributes = crate::attributes::encode(source);
             let upload_id = if plan.parts > 0 {
                 let response = mutate(self.store.authenticated(cancel, |config| {
@@ -124,12 +135,13 @@ impl Saver for S3Saver {
                 attributes,
                 attribute_notices: crate::attributes::notices(source, destination),
                 destination: destination.clone(),
+                conditions,
                 plan,
                 upload_id,
                 current: BytesMut::with_capacity(plan.size.min(PART_SIZE as u64) as usize),
                 bytes: 0,
                 next_part: 1,
-                inflight: crate::parts::PartScheduler::new(),
+                inflight: crate::parts::PartScheduler::new(self.store.write_jobs),
                 completed: Vec::with_capacity(plan.parts as usize),
                 completed_bytes: 0,
                 full_crc: CRC32.digest(),
@@ -181,6 +193,7 @@ struct S3WriteSession {
     attributes: std::collections::HashMap<String, String>,
     store: S3Store,
     class: DataClass,
+    conditions: super::WriteConditions,
     destination: Location,
     plan: UploadPlan,
     upload_id: Option<String>,
@@ -254,7 +267,7 @@ impl S3WriteSession {
             return Err(self.integrity("part length does not match the upload plan"));
         }
         // Reserve a shared slot before keeping a second part buffer, so uploads
-        // cannot each accumulate their own four in-flight part bodies.
+        // cannot each accumulate a full set of in-flight part bodies.
         let slot = self.store.transfer_slot(cancel).await?;
         let body = self.current.split().freeze();
         self.current = BytesMut::with_capacity(
@@ -471,6 +484,8 @@ impl WriteSession for S3WriteSession {
                                         .key(&id.key)
                                         .storage_class(storage_class(this.class))
                                         .content_length(this.plan.size as i64)
+                                        .set_if_match(this.conditions.if_match.clone())
+                                        .set_if_none_match(this.conditions.if_none_match.clone())
                                         .checksum_crc32(checksum)
                                         .body(body)
                                         .customize()
@@ -533,6 +548,8 @@ impl WriteSession for S3WriteSession {
                                 .upload_id(this.upload_id.as_deref().expect("multipart session"))
                                 .multipart_upload(parts)
                                 .checksum_type(ChecksumType::FullObject)
+                                .set_if_match(this.conditions.if_match.clone())
+                                .set_if_none_match(this.conditions.if_none_match.clone())
                                 .checksum_crc32(checksum)
                                 .mpu_object_size(this.plan.size as i64)
                                 .customize()

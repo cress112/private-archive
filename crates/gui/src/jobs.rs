@@ -20,7 +20,7 @@ use tokio::{
 };
 
 pub type JobId = u64;
-pub const ACTIVE_LIMIT: usize = 2;
+pub type OperationJobs = Parallelism<2, 4>;
 const RESULT_PAGE_ROWS: usize = 64;
 const RESULT_ROW_BYTES: usize = 16 * 1024;
 const DIAGNOSTIC_BYTES: usize = 60 * 1024;
@@ -30,6 +30,7 @@ pub struct Confirmation {
     pub uri: String,
     pub objects: u64,
     pub bytes: Option<u64>,
+    pub copy: Option<CopyConfirmation>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +44,7 @@ pub enum Outcome {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counts {
     pub copied: u64,
+    pub copy_skips: CopySkips,
     pub bytes: u64,
     pub removed: u64,
     pub accepted: u64,
@@ -186,6 +188,32 @@ impl Job {
             .map_err(output_error)
     }
 
+    fn confirmation<'a>(
+        &'a self,
+        request: Confirmation,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, bool> {
+        Box::pin(async move {
+            let (sender, response) = oneshot::channel();
+            {
+                let mut state = self.state.lock().unwrap();
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                state.confirmation = Some((request, sender));
+            }
+            self.changes.notify_one();
+            let approved = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => false,
+                response = response => response.unwrap_or(false),
+            };
+            self.state.lock().unwrap().confirmation.take();
+            self.changes.notify_one();
+            Ok(approved)
+        })
+    }
+
     fn active(&self) -> bool {
         self.state.lock().unwrap().outcome.is_none()
     }
@@ -205,11 +233,11 @@ impl Job {
         if self.cancel.is_cancelled() || state.outcome.is_some() {
             return false;
         }
-        let Some((_, sender)) = state.confirmation.take() else {
+        let Some((confirmation, sender)) = state.confirmation.take() else {
             return false;
         };
         let accepted = sender.send(approved).is_ok();
-        state.declined = accepted && !approved;
+        state.declined = accepted && !approved && confirmation.copy.is_none();
         self.changes.notify_one();
         accepted
     }
@@ -229,6 +257,7 @@ impl Job {
                 match summary {
                     Summary::Copy(summary) => {
                         state.counts.copied = summary.files;
+                        state.counts.copy_skips = summary.skips;
                         state.counts.bytes = summary.bytes;
                         state.counts.ignored = summary.ignored;
                     }
@@ -316,11 +345,7 @@ impl Job {
             self.changes.notify_one();
             return;
         }
-        let log = self.log.clone();
-        let result = tokio::task::spawn_blocking(move || log.lock().unwrap().append(row))
-            .await
-            .map_err(output_error)
-            .and_then(|result| result.map_err(output_error));
+        let result = self.append_result(row).await;
         if let Err(error) = result {
             let mut state = self.state.lock().unwrap();
             if !state.output_failed {
@@ -334,6 +359,14 @@ impl Job {
             }
         }
         self.changes.notify_one();
+    }
+
+    async fn append_result(&self, row: String) -> Result<(), OperationError> {
+        let log = self.log.clone();
+        tokio::task::spawn_blocking(move || log.lock().unwrap().append(row))
+            .await
+            .map_err(output_error)
+            .and_then(|result| result.map_err(output_error))
     }
 }
 
@@ -355,6 +388,51 @@ impl WarningSink for Job {
 }
 
 impl OperationObserver for Job {
+    fn copy_candidate<'a>(
+        &'a self,
+        source: &'a Location,
+        destination: &'a Location,
+        reason: CopyReason,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            let reason = match reason {
+                CopyReason::Same => "同一",
+                CopyReason::MtimeUnavailable => "元ファイルの更新日時を比較できない",
+                CopyReason::ChecksumUnavailable => "ファイル全体のチェックサムを比較できない",
+            };
+            self.append_result(format!(
+                "確認対象 {:?} → {:?} · {reason}",
+                source.display(),
+                destination.display()
+            ))
+            .await
+        })
+    }
+
+    fn confirm_copy<'a>(
+        &'a self,
+        summary: CopyConfirmation,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, bool> {
+        self.confirmation(
+            Confirmation {
+                uri: String::new(),
+                objects: summary.same + summary.unknown,
+                bytes: None,
+                copy: Some(summary),
+            },
+            cancel,
+        )
+    }
+
+    fn copy_skips(&self, skips: CopySkips) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            self.state.lock().unwrap().counts.copy_skips = skips;
+            self.changes.notify_one();
+            Ok(())
+        })
+    }
+
     fn copied<'a>(&'a self, outcome: CopyOutcome) -> PortFuture<'a, ()> {
         Box::pin(async move {
             self.record(
@@ -406,40 +484,23 @@ impl RemoveObserver for Job {
         summary: ObjectPlanSummary,
         cancel: &'a CancelContext,
     ) -> PortFuture<'a, bool> {
-        Box::pin(async move {
-            let (sender, response) = oneshot::channel();
-            let mut uri = root.display();
-            for selection in additional.iter().take(4) {
-                uri.push('\n');
-                uri.push_str(&selection.root.display());
-            }
-            if additional.len() > 4 {
-                uri.push_str(&format!("\nほか {} 件", additional.len() - 4));
-            }
-            {
-                let mut state = self.state.lock().unwrap();
-                if cancel.is_cancelled() {
-                    return Ok(false);
-                }
-                state.confirmation = Some((
-                    Confirmation {
-                        uri,
-                        objects: summary.objects,
-                        bytes: summary.total_bytes,
-                    },
-                    sender,
-                ));
-            }
-            self.changes.notify_one();
-            let approved = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => false,
-                response = response => response.unwrap_or(false),
-            };
-            self.state.lock().unwrap().confirmation.take();
-            self.changes.notify_one();
-            Ok(approved)
-        })
+        let mut uri = root.display();
+        for selection in additional.iter().take(4) {
+            uri.push('\n');
+            uri.push_str(&selection.root.display());
+        }
+        if additional.len() > 4 {
+            uri.push_str(&format!("\nほか {} 件", additional.len() - 4));
+        }
+        self.confirmation(
+            Confirmation {
+                uri,
+                objects: summary.objects,
+                bytes: summary.total_bytes,
+                copy: None,
+            },
+            cancel,
+        )
     }
 
     fn removed(&self, location: Location) -> PortFuture<'_, ()> {
@@ -558,6 +619,7 @@ fn output_error(error: impl std::fmt::Display) -> OperationError {
 pub struct Jobs {
     changes: Arc<Notify>,
     state: Mutex<JobsState>,
+    limit: OperationJobs,
 }
 
 #[derive(Default)]
@@ -569,6 +631,13 @@ struct JobsState {
 }
 
 impl Jobs {
+    pub fn with_limit(limit: OperationJobs) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
     /// Start on the frontend worker's Tokio LocalSet. The copy engine's
     /// borrowed stream is polled there alongside other operations.
     pub fn start(
@@ -615,7 +684,7 @@ impl Jobs {
             .keys()
             .filter(|id| state.jobs[id].active())
             .count()
-            >= ACTIVE_LIMIT
+            >= self.limit.get()
         {
             return Err(OperationError::new(
                 ErrorKind::Unavailable,

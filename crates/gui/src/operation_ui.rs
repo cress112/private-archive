@@ -427,9 +427,19 @@ fn row(snapshot: Snapshot) -> JobRow {
         Kind::Reconcile => "再照合",
     };
     let mut problem = String::new();
+    let copy_confirmation = snapshot
+        .confirmation
+        .as_ref()
+        .is_some_and(|view| view.copy.is_some());
     let confirmation = snapshot
         .confirmation
         .map(|view| {
+            if let Some(copy) = view.copy {
+                return format!(
+                    "コピー前の確認 · 同一 {}件 · 判定不能 {}件。確認対象の全件に適用します。",
+                    copy.same, copy.unknown
+                );
+            }
             format!(
                 "{} · {}件 · 合計 {}。削除を承認しますか？",
                 view.uri,
@@ -471,7 +481,16 @@ fn row(snapshot: Snapshot) -> JobRow {
     };
     let counts = snapshot.counts;
     let result = match snapshot.kind {
-        Kind::Copy => format!("コピー {}件 · {} bytes", counts.copied, counts.bytes),
+        Kind::Copy => {
+            let mut result = format!("コピー {}件 · {} bytes", counts.copied, counts.bytes);
+            if counts.copy_skips.same != 0 || counts.copy_skips.unknown != 0 {
+                result.push_str(&format!(
+                    " · スキップ 同一 {}件 / 判定不能 {}件",
+                    counts.copy_skips.same, counts.copy_skips.unknown
+                ));
+            }
+            result
+        }
         Kind::Move => format!("コピー {}件 · 元を削除 {}件", counts.copied, counts.removed),
         Kind::Remove => format!("削除 {}件", counts.removed),
         Kind::Restore => format!("復元受付 {}件", counts.accepted),
@@ -554,6 +573,7 @@ fn row(snapshot: Snapshot) -> JobRow {
         )
         .into(),
         confirmation: confirmation.into(),
+        copy_confirmation,
         problem: problem.into(),
         diagnostics: snapshot.diagnostics.into(),
         cancellable: snapshot.outcome.is_none() && !snapshot.cancelling,
@@ -609,7 +629,10 @@ pub fn publish_jobs(ui: &AppWindow, shared: &Shared) {
     };
     if let Some(row) = rows.iter().find(|row| row.id == previous.id) {
         ui.set_job_selected(row.clone());
-        if ui.get_jobs_open() && row.finished && !previous.finished {
+        if ui.get_jobs_open() && row.copy_confirmation && !previous.copy_confirmation {
+            ui.set_job_results(ModelRc::new(VecModel::<slint::SharedString>::default()));
+            ui.invoke_job_page(0);
+        } else if ui.get_jobs_open() && row.finished && !previous.finished {
             ui.invoke_job_page(0);
         }
     }
@@ -642,7 +665,11 @@ fn install_jobs(
             if !selected.confirmation.is_empty()
                 && let Ok(id) = selected.id.parse()
             {
-                sh.jobs.reply(id, false);
+                if selected.copy_confirmation {
+                    sh.jobs.cancel(id);
+                } else {
+                    sh.jobs.reply(id, false);
+                }
             }
             ui.set_jobs_open(false);
             ui.set_job_selected(JobRow::default());
@@ -770,6 +797,7 @@ mod tests {
                 uri: "s3://bucket/p/".into(),
                 objects: 2,
                 bytes: None,
+                copy: None,
             }),
             current: None,
             progress: None,

@@ -82,6 +82,39 @@ def copy_roundtrip(binary, cli, images, work):
     return runner.results
 
 
+def copy_confirmation(binary, images, work):
+    source = work / "source"
+    source.write_bytes(b"xyz")
+    (work / "config").write_text("")
+    uri = "s3://bucket/existing"
+
+    def route(request, _):
+        if request["method"] == "HEAD":
+            return faults.head(3, ETag='"original"')
+        assert request["method"] == "PUT" and request["headers"] == {"if-match": '"original"'}, request
+        return faults.response(headers={"ETag": '"updated"'})
+
+    with faults.fixture(route) as (state, endpoint):
+        runner = Runner(binary, work, images, endpoint)
+        actions = form(1, source=str(source), destination=uri) + [
+            wait_jobs(active=1, confirm=1), action("wait_results", count=1), shot("confirm"),
+            action("job_reply", approved=False), wait_jobs(active=0, confirm=0), shot("skipped"),
+            action("jobs_close"),
+        ]
+        actions += form(1, source=str(source), destination=uri) + [
+            wait_jobs(active=1, confirm=1), action("wait_results", count=1),
+            action("job_reply", approved=True), wait_jobs(active=0, confirm=0), shot("overwritten"),
+        ]
+        states = runner.run("copy-confirmation", actions)
+        assert "判定不能 1件" in by_id(states["confirm"], 1)["confirmation"]
+        assert uri in states["confirm"]["job_results"][0]
+        assert "完了" in by_id(states["skipped"], 1)["title"]
+        assert "スキップ 同一 0件 / 判定不能 1件" in by_id(states["skipped"], 1)["summary"]
+        assert "コピー 1件" in by_id(states["overwritten"], 2)["summary"]
+        assert [request["method"] for request in state.seen] == ["HEAD", "HEAD", "PUT", "HEAD"]
+    return runner.results
+
+
 def delete_and_cancel(binary, images, work):
     uri = "s3://bucket/same"
 
@@ -251,6 +284,8 @@ def parallel_copy(binary, images, work):
         runner = Runner(binary, work, images, endpoint, command_prefix=prefix)
         actions = form(1, source=str(local), destination="s3://bucket/one") + [wait_jobs(count=1, active=1)]
         actions += form(1, source=str(local), destination="s3://bucket/two") + [wait_jobs(count=2, active=2)]
+        actions += form(1, source=str(local), destination="s3://bucket/three") + [wait_jobs(count=3, active=3)]
+        actions += form(1, source=str(local), destination="s3://bucket/four") + [action("wait_form"), shot("parallel-full"), action("form_close")]
         actions += [action("jobs"), action("job_select", id="1"),
                     action("wait_remote_log", value="S3 SDK  PutObject  s3://bucket/one"), shot("sdk-first"),
                     action("job_select", id="2"),
@@ -262,18 +297,20 @@ def parallel_copy(binary, images, work):
         def release(process, report):
             wait_state(process, report, "parallel-local", timeout=35)
             deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and sum(req["method"] == "PUT" for req in state.seen) < 2:
+            while time.monotonic() < deadline and sum(req["method"] == "PUT" for req in state.seen) < 3:
                 time.sleep(.03)
             sent = [req for req in state.seen if req["method"] == "PUT"]
-            assert len(sent) == 2 and all(req["length"] >= local.stat().st_size for req in sent), sent
+            assert len(sent) == 3 and all(req["length"] >= local.stat().st_size for req in sent), sent
             state.release.set()
 
-        states = runner.run("parallel-copy", actions, coordinate=release)
-        assert states["parallel-settings"]["settings_open"] and states["parallel-settings"]["active_count"] == 2
-        assert states["parallel-local"]["active_count"] == 2 and not rows(states["parallel-local"])
+        states = runner.run("parallel-copy", actions, coordinate=release, extra=("--operation-jobs", "3"))
+        assert "実行枠" in states["parallel-full"]["form"]["error"]
+        assert len(states["parallel-full"]["jobs"]) == 3
+        assert states["parallel-settings"]["settings_open"] and states["parallel-settings"]["active_count"] == 3
+        assert states["parallel-local"]["active_count"] == 3 and not rows(states["parallel-local"])
         assert states["sdk-first"]["job_remote_log"] == "S3 SDK  PutObject  s3://bucket/one"
         assert states["sdk-second"]["job_remote_log"] == "S3 SDK  PutObject  s3://bucket/two"
-        assert all("完了" in by_id(states["parallel-done"], number)["title"] for number in [1, 2])
+        assert all("完了" in by_id(states["parallel-done"], number)["title"] for number in [1, 2, 3])
         if prefix:
             assert runner.results[0]["peak_rss_bytes"] > 0
         return runner.results
@@ -356,6 +393,7 @@ def main():
     binary, cli = args.binary.resolve(), args.cli.resolve()
     results = []
     cases = [lambda work: copy_roundtrip(binary, cli, args.screenshots, work),
+             lambda work: copy_confirmation(binary, args.screenshots, work),
              lambda work: delete_and_cancel(binary, args.screenshots, work),
              lambda work: delete_pages(binary, args.screenshots, work),
              lambda work: restore_selection(binary, args.screenshots, work),

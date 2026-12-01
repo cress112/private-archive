@@ -13,6 +13,7 @@ fn entry(source: Location, destination: Location) -> ResolvedCopy {
         source_metadata: meta,
         destination_observation: DestinationObservation::Missing,
         retries_used: 0,
+        disposition: Default::default(),
     }
 }
 #[tokio::test]

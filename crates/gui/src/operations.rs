@@ -130,7 +130,7 @@ pub(crate) async fn store(
     if store.namespace() != prepared.namespace {
         return Err(input("操作対象は現在の接続先の記録ではありません"));
     }
-    Ok(store)
+    Ok(store.with_write_jobs(prepared.s3_write_jobs))
 }
 
 pub async fn execute(

@@ -4,7 +4,8 @@ mod local;
 mod s3;
 pub use local::{LocalLoader, LocalSaver};
 pub use s3::{
-    CopyPlan, S3Loader, S3RemoteCopy, S3Remover, S3Restorer, S3Saver, S3Store, UploadPlan,
+    CopyPlan, S3Loader, S3RemoteCopy, S3Remover, S3Restorer, S3Saver, S3Store, S3WriteJobs,
+    UploadPlan,
 };
 
 mod sqlite;

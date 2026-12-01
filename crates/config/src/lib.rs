@@ -1,5 +1,7 @@
 //! Shared configuration resolution and explicit atomic editing for CLI and GUI.
-use archive_domain::{DataClass, Location, LogLevel, RestoreTier, compile_ignore};
+use archive_domain::{
+    CopyAction, CopyMatch, CopyPolicy, DataClass, Location, LogLevel, RestoreTier, compile_ignore,
+};
 use serde::Deserialize;
 use std::{
     ffi::OsStr,
@@ -25,6 +27,9 @@ pub struct Settings {
     pub index_location: Effective<Location>,
     pub data_class: Effective<DataClass>,
     pub copy_retry_count: Effective<u32>,
+    pub copy_match: Effective<CopyMatch>,
+    pub copy_on_same: Effective<CopyAction>,
+    pub copy_on_unknown: CopyAction,
     pub restore_tier: Effective<RestoreTier>,
     pub ignore: Effective<Vec<String>>,
     pub log_level: Effective<LogLevel>,
@@ -35,6 +40,9 @@ pub struct Overrides {
     pub index_location: Option<std::ffi::OsString>,
     pub data_class: Option<String>,
     pub copy_retry_count: Option<u32>,
+    pub copy_match: Option<CopyMatch>,
+    pub copy_on_same: Option<CopyAction>,
+    pub copy_on_unknown: Option<CopyAction>,
     pub restore_tier: Option<String>,
     pub ignore: Option<Vec<String>>,
     pub log_level: Option<String>,
@@ -111,6 +119,10 @@ struct Copy {
     data_class: Option<String>,
     #[serde(rename = "retry-count")]
     retry_count: Option<u32>,
+    #[serde(rename = "match")]
+    compare: Option<CopyMatch>,
+    #[serde(rename = "on-same")]
+    on_same: Option<CopyAction>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -272,6 +284,7 @@ fn resolve_document(
     for patterns in [&doc.ignore, &overrides.ignore].into_iter().flatten() {
         compile_ignore(&paths.cwd, patterns).map_err(ConfigError::Invalid)?;
     }
+    let copy = CopyPolicy::default();
     Ok(Settings {
         config_path,
         index_location: choose(
@@ -281,10 +294,23 @@ fn resolve_document(
         ),
         data_class: choose(DataClass::Standard, file_class, runtime_class),
         copy_retry_count: choose(0, doc.copy.retry_count, overrides.copy_retry_count),
+        copy_match: choose(copy.compare, doc.copy.compare, overrides.copy_match),
+        copy_on_same: choose(copy.on_same, doc.copy.on_same, overrides.copy_on_same),
+        copy_on_unknown: overrides.copy_on_unknown.unwrap_or(copy.on_unknown),
         restore_tier: choose(RestoreTier::Bulk, file_tier, runtime_tier),
         ignore: choose(vec![], doc.ignore, overrides.ignore),
         log_level: choose(LogLevel::Info, file_level, runtime_level),
     })
+}
+
+impl Settings {
+    pub fn copy_policy(&self) -> CopyPolicy {
+        CopyPolicy {
+            compare: self.copy_match.value,
+            on_same: self.copy_on_same.value,
+            on_unknown: self.copy_on_unknown,
+        }
+    }
 }
 
 mod edit;

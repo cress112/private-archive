@@ -1,5 +1,5 @@
 use archive_config::*;
-use archive_domain::{DataClass, Location, LogLevel};
+use archive_domain::{CopyAction, CopyMatch, DataClass, Location, LogLevel};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 fn fixture() -> (tempfile::TempDir, Paths) {
@@ -37,12 +37,17 @@ fn edits_round_trip_all_keys_preserving_unedited_text_and_runtime_precedence() {
     let changes = [
         Change::Set(ConfigValue::IndexLocation("cache/index.db".into())),
         Change::Set(ConfigValue::DataClass(DataClass::Archived)),
+        Change::Set(ConfigValue::CopyMatch(CopyMatch::Mtime)),
+        Change::Set(ConfigValue::CopyOnSame(CopyAction::Ask)),
         Change::Set(ConfigValue::parse(ConfigKey::RestoreTier, "Standard").unwrap()),
         Change::Set(ConfigValue::parse(ConfigKey::Ignore, r"*.tmp,a\,b,\!literal").unwrap()),
         Change::Set(ConfigValue::LogLevel(LogLevel::Warn)),
     ];
     let settings = apply_changes(&paths, Some(&path), &changes).unwrap();
     assert_eq!(settings.data_class.value, DataClass::Archived);
+    assert_eq!(settings.copy_match.value, CopyMatch::Mtime);
+    assert_eq!(settings.copy_match.origin, Origin::ConfigFile);
+    assert_eq!(settings.copy_on_same.value, CopyAction::Ask);
     assert_eq!(settings.log_level.value, LogLevel::Warn);
     assert_eq!(settings.ignore.value, ["*.tmp", "a,b", r"\!literal"]);
     assert_eq!(
@@ -59,12 +64,18 @@ fn edits_round_trip_all_keys_preserving_unedited_text_and_runtime_precedence() {
         Overrides {
             log_level: Some("trace".into()),
             ignore: Some(vec![]),
+            copy_match: Some(CopyMatch::MtimeAndChecksum),
+            copy_on_same: Some(CopyAction::Overwrite),
             ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(effective.log_level.value, LogLevel::Trace);
     assert_eq!(effective.log_level.origin, Origin::Runtime);
+    assert_eq!(effective.copy_match.origin, Origin::Runtime);
+    assert_eq!(effective.copy_policy().compare, CopyMatch::MtimeAndChecksum);
+    assert_eq!(effective.copy_policy().on_same, CopyAction::Overwrite);
+    assert_eq!(effective.copy_policy().on_unknown, CopyAction::Ask);
     assert!(effective.ignore.value.is_empty());
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
     let resets: Vec<_> = ConfigKey::ALL.into_iter().map(Change::Unset).collect();

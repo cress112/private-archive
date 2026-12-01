@@ -13,8 +13,8 @@ use tokio::{
     time::Instant,
 };
 
-const COPY_PREFLIGHT_CONCURRENCY: usize = 8;
-const COPY_TRANSFER_CONCURRENCY: usize = 2;
+pub type CopyJobs = Parallelism<2, 10>;
+pub type CopyPreflightJobs = Parallelism<8, 32>;
 
 pub struct CopyRequest {
     pub protected: Option<ObjectId>,
@@ -23,11 +23,17 @@ pub struct CopyRequest {
     pub cwd: PathBuf,
     pub ignore: Vec<String>,
     pub retry_count: u32,
+    pub policy: CopyPolicy,
+    pub jobs: CopyJobs,
+    pub preflight_jobs: CopyPreflightJobs,
 }
 
+#[derive(Clone, Copy)]
 struct TransferLimits {
     concurrency: usize,
     retry_count: u32,
+    approve: bool,
+    guard: bool,
 }
 
 struct FileRetries {
@@ -309,13 +315,20 @@ impl CopyEngine<'_> {
         cancel.check("cp-plan")?;
         let mut serial = false;
         let mut total = 0;
-        let retry_count = requests[0].retry_count;
+        let mut transfers = 0;
+        let mut confirmation = CopyConfirmation::default();
+        let mut skips = CopySkips::default();
+        let first = &requests[0];
         for request in requests {
-            if request.retry_count != retry_count {
+            if request.policy != first.policy
+                || request.retry_count != first.retry_count
+                || request.jobs != first.jobs
+                || request.preflight_jobs != first.preflight_jobs
+            {
                 return Err(OperationError::new(
                     ErrorKind::Input,
                     "cp-plan",
-                    "batch copies must share a retry count",
+                    "batch copies must share copy policy, retry and concurrency settings",
                 ));
             }
             let destination_is_directory = if matches!(request.destination, Location::Local(_))
@@ -335,9 +348,15 @@ impl CopyEngine<'_> {
             )?;
             // Preserve enumeration order if a destination can overwrite a source.
             serial |= layout.overlapping_s3_prefixes();
-            total += self
+            let entries = self
                 .prepare_plan(request, &layout, plan, index, warnings, cancel)
                 .await?;
+            total += entries.total;
+            transfers += entries.transfers;
+            confirmation.same += entries.confirmation.same;
+            confirmation.unknown += entries.confirmation.unknown;
+            skips.same += entries.skips.same;
+            skips.unknown += entries.skips.unknown;
         }
         if total == 0 {
             cancel.plan_progress(total);
@@ -348,13 +367,60 @@ impl CopyEngine<'_> {
             ));
         }
         plan.seal(cancel).await?;
-        cancel.plan_progress(total);
+        let waiting = confirmation.same + confirmation.unknown;
+        let mut approve = false;
+        if waiting != 0 {
+            let mut unavailable = None;
+            while let Some(entry) = plan.next(cancel).await? {
+                if let CopyDisposition::Confirm(reason) = entry.disposition {
+                    preflight_output(
+                        cancel,
+                        observer.copy_candidate(
+                            &entry.route.source(),
+                            &entry.route.destination(),
+                            reason,
+                        ),
+                    )
+                    .await?;
+                    if unavailable.is_none() {
+                        unavailable = transfer_available(&entry.source_metadata).err();
+                    }
+                }
+            }
+            cancel.check("cp-confirm")?;
+            approve = preflight_output(cancel, observer.confirm_copy(confirmation, cancel)).await?;
+            cancel.check("cp-confirm")?;
+            if approve {
+                if let Some(error) = unavailable {
+                    return Err(error);
+                }
+                transfers += waiting;
+            } else {
+                skips.same += confirmation.same;
+                skips.unknown += confirmation.unknown;
+            }
+            plan.rewind().await?;
+        }
+        preflight_output(cancel, observer.copy_skips(skips)).await?;
+        cancel.plan_progress(transfers);
+        if transfers == 0 {
+            return Ok(CopySummary {
+                skips,
+                ..CopySummary::default()
+            });
+        }
         let limits = TransferLimits {
-            concurrency: if serial { 1 } else { COPY_TRANSFER_CONCURRENCY },
-            retry_count,
+            concurrency: if serial { 1 } else { first.jobs.get() },
+            retry_count: first.retry_count,
+            approve,
+            guard: !first.policy.unconditional(),
         };
         self.transfer_plan(plan, observer, warnings, index, cancel, limits)
             .await
+            .map(|mut summary| {
+                summary.skips = skips;
+                summary
+            })
     }
 
     async fn prepare_plan(
@@ -365,7 +431,7 @@ impl CopyEngine<'_> {
         index: &Mutex<AttachedIndex<'_>>,
         warnings: &dyn WarningSink,
         cancel: &CancelContext,
-    ) -> Result<u64, OperationError> {
+    ) -> Result<PreparedCounts, OperationError> {
         // Exact S3 sources have no list phase. Resolve their key directly so
         // the source HEAD participates in that file's retry budget.
         let exact_s3 = layout.source.mode == SelectionMode::Exact
@@ -422,7 +488,7 @@ impl CopyEngine<'_> {
                     .try_buffer_unordered(if layout.overlapping_s3_prefixes() {
                         1
                     } else {
-                        COPY_PREFLIGHT_CONCURRENCY
+                        request.preflight_jobs.get()
                     })
             );
             while let Some(entry) = entries.try_next().await? {
@@ -436,7 +502,7 @@ impl CopyEngine<'_> {
             Ok::<(), OperationError>(())
         };
         let write_plan = async {
-            let mut entries = 0;
+            let mut entries = PreparedCounts::default();
             while let Some(entry) = receiver.recv().await {
                 if matches!(entry.source_metadata.location, Location::Remote(_)) {
                     index
@@ -461,8 +527,8 @@ impl CopyEngine<'_> {
                             .await;
                     }
                 }
+                entries.record(entry.disposition);
                 plan.append(entry, cancel).await?;
-                entries += 1;
             }
             Ok::<_, OperationError>(entries)
         };
@@ -487,13 +553,17 @@ impl CopyEngine<'_> {
             unknown: None,
         };
         loop {
-            match self.probe_file(&source, &destination, cancel).await {
-                Ok((source_metadata, destination_observation)) => {
+            match self
+                .probe_file(&source, &destination, request.policy, cancel)
+                .await
+            {
+                Ok((source_metadata, destination_observation, disposition)) => {
                     return Ok(ResolvedCopy {
                         route,
                         source_metadata,
                         destination_observation,
                         retries_used: retries.used,
+                        disposition,
                     });
                 }
                 Err(error) => {
@@ -509,25 +579,15 @@ impl CopyEngine<'_> {
         &self,
         source: &Location,
         destination: &Location,
+        policy: CopyPolicy,
         cancel: &CancelContext,
-    ) -> Result<(ObjectMetadata, DestinationObservation), OperationError> {
+    ) -> Result<(ObjectMetadata, DestinationObservation, CopyDisposition), OperationError> {
         let metadata = self.loader(source).stat(source, cancel).await?;
         if metadata.kind != EntryKind::File || metadata.size.is_none() {
             return Err(OperationError::new(
                 ErrorKind::Unsupported,
                 "cp-plan",
                 "source is not an ordinary file with a known size",
-            )
-            .at(source));
-        }
-        if matches!(
-            metadata.restore_state,
-            RestoreState::Archived | RestoreState::Restoring
-        ) {
-            return Err(OperationError::new(
-                ErrorKind::Unavailable,
-                "cp-plan",
-                "source is archived or restoring",
             )
             .at(source));
         }
@@ -542,7 +602,13 @@ impl CopyEngine<'_> {
             )
             .at(destination));
         }
-        Ok((metadata, observation))
+        let disposition = self
+            .disposition(policy, &metadata, &observation, cancel)
+            .await?;
+        if disposition == CopyDisposition::Transfer {
+            transfer_available(&metadata)?;
+        }
+        Ok((metadata, observation, disposition))
     }
 
     async fn transfer_plan(
@@ -557,22 +623,24 @@ impl CopyEngine<'_> {
         let work = &cancel.stop_copy_on_failure();
         let entries = stream::try_unfold(plan, |plan| async move {
             work.check("cp-transfer")?;
-            Ok(plan.next(work).await?.map(|entry| (entry, plan)))
+            while let Some(entry) = plan.next(work).await? {
+                match entry.disposition {
+                    CopyDisposition::Transfer => return Ok(Some((entry, plan))),
+                    CopyDisposition::Confirm(_) if limits.approve => {
+                        return Ok(Some((entry, plan)));
+                    }
+                    CopyDisposition::Skip(_) | CopyDisposition::Confirm(_) => {}
+                }
+            }
+            Ok(None)
         });
         let mut transfers = pin!(
             entries
                 .map(|entry| async move {
                     let result = match entry {
                         Ok(entry) => {
-                            self.transfer_file(
-                                entry,
-                                observer,
-                                warnings,
-                                index,
-                                work,
-                                limits.retry_count,
-                            )
-                            .await
+                            self.transfer_file(entry, observer, warnings, index, work, limits)
+                                .await
                         }
                         Err(error) => Err(error),
                     };
@@ -643,7 +711,7 @@ impl CopyEngine<'_> {
         warnings: &dyn WarningSink,
         index: &Mutex<AttachedIndex<'_>>,
         work: &CancelContext,
-        retry_count: u32,
+        limits: TransferLimits,
     ) -> Result<u64, OperationError> {
         let source = entry.route.source();
         let destination = entry.route.destination();
@@ -656,7 +724,7 @@ impl CopyEngine<'_> {
             entry.source_metadata.size,
         );
         let mut retries = FileRetries {
-            limit: retry_count,
+            limit: limits.retry_count,
             used: entry.retries_used,
             unknown: None,
         };
@@ -668,7 +736,15 @@ impl CopyEngine<'_> {
             }
             .observe_transfer(&file);
             match self
-                .transfer_body(&entry, &source, &destination, index, warnings, &attempt)
+                .transfer_body(
+                    &entry,
+                    &source,
+                    &destination,
+                    index,
+                    warnings,
+                    &attempt,
+                    limits.guard,
+                )
                 .await
             {
                 Ok(saved) => break saved,
@@ -753,15 +829,31 @@ impl CopyEngine<'_> {
         index: &Mutex<AttachedIndex<'_>>,
         warnings: &dyn WarningSink,
         cancel: &CancelContext,
+        guard: bool,
     ) -> Result<SaveOutcome, OperationError> {
         cancel.check("cp-transfer")?;
+        let expected_destination = guard.then_some(&entry.destination_observation);
         if matches!(entry.route, CopyRoute::Remote { .. }) {
             return self
                 .remote_copy
-                .copy(&entry.source_metadata, destination, warnings, cancel)
+                .copy_checked(
+                    &entry.source_metadata,
+                    destination,
+                    expected_destination,
+                    warnings,
+                    cancel,
+                )
                 .await;
         }
         let mut opened = self.loader(source).open(source, cancel).await?;
+        if guard && !same_copy_revision(&entry.source_metadata, &opened.metadata) {
+            return Err(OperationError::new(
+                ErrorKind::Io,
+                "cp-transfer",
+                "source changed after preflight",
+            )
+            .at(source));
+        }
         if matches!(source, Location::Remote(_)) {
             index
                 .lock()
@@ -771,10 +863,60 @@ impl CopyEngine<'_> {
         }
         let mut session = self
             .saver(destination)
-            .begin(destination, &opened.metadata, cancel)
+            .begin_checked(destination, &opened.metadata, expected_destination, cancel)
             .await?;
         stream_to_session(&mut opened.body, session.as_mut(), warnings, cancel).await
     }
+}
+
+async fn preflight_output<T>(
+    cancel: &CancelContext,
+    output: PortFuture<'_, T>,
+) -> Result<T, OperationError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            cancel.check("cp-confirm")?;
+            unreachable!("cancellation is active");
+        }
+        result = output => result,
+    }
+}
+
+#[derive(Default)]
+struct PreparedCounts {
+    total: u64,
+    transfers: u64,
+    skips: CopySkips,
+    confirmation: CopyConfirmation,
+}
+
+impl PreparedCounts {
+    fn record(&mut self, disposition: CopyDisposition) {
+        self.total += 1;
+        match disposition {
+            CopyDisposition::Transfer => self.transfers += 1,
+            CopyDisposition::Skip(CopyReason::Same) => self.skips.same += 1,
+            CopyDisposition::Skip(_) => self.skips.unknown += 1,
+            CopyDisposition::Confirm(CopyReason::Same) => self.confirmation.same += 1,
+            CopyDisposition::Confirm(_) => self.confirmation.unknown += 1,
+        }
+    }
+}
+
+fn transfer_available(metadata: &ObjectMetadata) -> Result<(), OperationError> {
+    if matches!(
+        metadata.restore_state,
+        RestoreState::Archived | RestoreState::Restoring
+    ) {
+        return Err(OperationError::new(
+            ErrorKind::Unavailable,
+            "cp-plan",
+            "source is archived or restoring",
+        )
+        .at(&metadata.location));
+    }
+    Ok(())
 }
 
 fn route_error(

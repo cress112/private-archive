@@ -130,6 +130,9 @@ impl PreparedGui {
             ignore: self.settings.ignore.value.clone(),
             protected: self.protected_index(),
             retry_count: self.settings.copy_retry_count.value,
+            policy: self.settings.copy_policy(),
+            jobs: self.copy_jobs,
+            preflight_jobs: self.preflight_jobs,
         })
     }
 

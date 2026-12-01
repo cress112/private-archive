@@ -175,7 +175,10 @@ def main():
             with fixture(broken)as(state,endpoint):
                 result=run(binary,endpoint,work,["cp","s3://bucket/source",str(out)],1);assert out.read_bytes()==b"original";assert result.stdout==b"";assert not list(work.glob(".private-archive-*"));passed.append("bad checksum preserves destination"if corrupt else"short GET preserves destination")
         def copy_route(request,state):
-            if request["method"]=="HEAD":return head()if"/source"in request["path"]or any(r["method"]=="PUT"for r in state.seen)else response(404)
+            if request["method"] == "HEAD":
+                if "/source" in request["path"]:
+                    return head(ETag='"source"')
+                return head(ETag='"copy"') if any(r["method"] == "PUT" for r in state.seen) else response(404)
             return response(body=b'<CopyObjectResult><ETag>"copy"</ETag></CopyObjectResult>')
         with fixture(lambda request,state: response(200,b"<Error><Code>InternalError</Code><Message>embedded</Message></Error>")if request["method"]=="PUT"else copy_route(request,state))as(state,endpoint):
             result=run(binary,endpoint,work,["cp","s3://bucket/source","s3://bucket/dest"],1);assert sum(r["method"]=="PUT"for r in state.seen)==1;assert result.stdout==b"";passed.append("Copy HTTP 200 Error: failure without retry")

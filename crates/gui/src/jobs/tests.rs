@@ -23,6 +23,7 @@ async fn first_cancel_preserves_success_confirmed_during_shutdown() {
                         )
                         .await;
                         Ok(Summary::Copy(CopySummary {
+                            skips: Default::default(),
                             files: 1,
                             bytes: 4,
                             ..CopySummary::default()

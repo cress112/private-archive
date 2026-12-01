@@ -99,6 +99,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 status = 404
         elif self.command == 'GET' and path == '/bucket/source':
+            headers['ETag'] = '"data"'
             response = b'x'
         else:
             raise AssertionError(request)
@@ -239,7 +240,7 @@ def main():
 
         state['get_error'] = 403
         output = work / 'download'
-        result = run(['cp', 's3://bucket/source', str(output)])
+        result = run(['cp', 's3://bucket/source', str(output), '--on-unknown', 'overwrite'])
         assert output.read_bytes() == b'x' and b'[Index]' in result.stderr
         assert not any(r['method'] == 'PUT' for r in state['seen'])
         state['get_error'] = None
@@ -247,7 +248,7 @@ def main():
 
         before = state['db']
         state['put_error'] = 500
-        result = run(['cp', 's3://bucket/source', str(output)])
+        result = run(['cp', 's3://bucket/source', str(output), '--on-unknown', 'overwrite'])
         assert output.read_bytes() == b'x' and b'[Index]' in result.stderr
         assert state['db'] == before
         assert sum(r['method'] == 'PUT' for r in state['seen']) == 1
@@ -262,7 +263,7 @@ def main():
         passed.append('ordinary local DB copied externally to S3 works without cache/ETag sidecar')
 
         state['db'], state['etag'] = b'broken existing index', '"corrupt"'
-        run(['cp', 's3://bucket/source', str(output)])
+        run(['cp', 's3://bucket/source', str(output), '--on-unknown', 'overwrite'])
         assert state['db'] == b'broken existing index'
         assert not any(r['method'] == 'PUT' for r in state['seen'])
         reconcile(1)

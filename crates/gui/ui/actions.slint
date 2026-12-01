@@ -4,7 +4,7 @@ import { Button, LineEdit } from "controls.slint";
 export struct RestoreRow { uri: string, namespace: string, recursive: bool, depth: string }
 export struct JobProgressRow { label: string, status: string, fraction: float, has-bar: bool }
 export struct JobRow {
-    id: string, title: string, subject: string, summary: string, confirmation: string,
+    id: string, title: string, subject: string, summary: string, confirmation: string, copy-confirmation: bool,
     problem: string, diagnostics: string, cancellable: bool, finished: bool,
     progress-label: string, progress-fraction: float, progress-rows: [JobProgressRow],
     active-files: [JobProgressRow],
@@ -176,7 +176,9 @@ export component JobPanel inherits FocusScope {
 
     capture-key-pressed(event) => {
         if event.text == Key.Escape {
-            if root.selected.confirmation != "" {
+            if root.selected.copy-confirmation {
+                root.cancel();
+            } else if root.selected.confirmation != "" {
                 root.reply(false);
             } else {
                 root.close();
@@ -208,13 +210,13 @@ export component JobPanel inherits FocusScope {
                 if root.selected.id != "": Text { text: root.selected.summary; color: #27364b; wrap: word-wrap; }
                 if root.selected.confirmation != "": Text { text: root.selected.confirmation; color: #7c3900; wrap: word-wrap; }
                 if root.selected.problem != "": Text { text: root.selected.problem; color: #a32927; wrap: word-wrap; }
-                if root.selected.progress-label != "" && !root.history: ListView {
+                if root.selected.progress-label != "" && !root.history && !root.selected.copy-confirmation: ListView {
                     for file in root.selected.progress-rows: JobProgressLine { height: 24px; progress-row: file; }
                 }
                 if root.history: VerticalLayout {
                     for file in root.selected.active-files: JobProgressLine { height: 24px; progress-row: file; }
                 }
-                if root.selected.progress-label == "" || root.history: ListView {
+                if root.selected.progress-label == "" || root.history || root.selected.copy-confirmation: ListView {
                     for row in root.rows: Text { text: row; color: #27364b; font-size: 12px; wrap: word-wrap; }
                 }
                 if root.selected.diagnostics != "": ScrollView { height: 72px; Text { text: root.selected.diagnostics; color: #52637c; wrap: word-wrap; font-size: 11px; } }
@@ -222,14 +224,14 @@ export component JobPanel inherits FocusScope {
         }
         HorizontalLayout {
             spacing: 6px;
-            Button { width: 64px; text: "前へ"; enabled: root.previous && (root.history || root.selected.progress-label == ""); clicked => { root.page(-1); } }
-            Button { width: 64px; text: "次へ"; enabled: root.next && (root.history || root.selected.progress-label == ""); clicked => { root.page(1); } }
+            Button { width: 64px; text: "前へ"; enabled: root.previous && (root.history || root.selected.progress-label == "" || root.selected.copy-confirmation); clicked => { root.page(-1); } }
+            Button { width: 64px; text: "次へ"; enabled: root.next && (root.history || root.selected.progress-label == "" || root.selected.copy-confirmation); clicked => { root.page(1); } }
             Button { width: 100px; text: root.selected.progress-label != "" && !root.history ? "全明細を表示" : "明細再読込"; enabled: root.selected.id != ""; clicked => { root.history = true; root.page(0); } }
             if root.history && root.selected.progress-label != "": Button { width: 100px; text: "進捗を表示"; clicked => { root.history = false; } }
             Rectangle { horizontal-stretch: 1; }
             if root.selected.cancellable: Button { width: 92px; text: "操作を取消"; clicked => { root.cancel(); } }
-            if root.selected.confirmation != "": Button { width: 92px; text: "拒否"; clicked => { root.reply(false); } }
-            if root.selected.confirmation != "": Button { width: 106px; text: "削除を承認"; clicked => { root.reply(true); } }
+            if root.selected.confirmation != "": Button { width: 92px; text: root.selected.copy-confirmation ? "スキップ" : "拒否"; enabled: !root.selected.copy-confirmation || root.rows.length > 0; clicked => { root.reply(false); } }
+            if root.selected.confirmation != "": Button { width: 106px; text: root.selected.copy-confirmation ? "上書き" : "削除を承認"; enabled: !root.selected.copy-confirmation || root.rows.length > 0; clicked => { root.reply(true); } }
             Button { width: 78px; text: "閉じる"; clicked => { root.close(); } }
         }
         if root.selected.progress-label != "": HorizontalLayout {

@@ -5,7 +5,9 @@ pub use ports::*;
 pub use selection::*;
 
 mod copy;
-pub use copy::{CopyEngine, CopyRequest};
+mod copy_match;
+pub use copy::{CopyEngine, CopyJobs, CopyPreflightJobs, CopyRequest};
+pub use copy_match::same_copy_revision;
 mod reconcile;
 pub use reconcile::*;
 mod index_file;

@@ -88,13 +88,6 @@ impl CopyMode {
                 }),
         }
     }
-
-    fn destination_match(self) -> Option<String> {
-        match self {
-            Self::Copy(_) => None,
-            Self::Move => Some("*".into()),
-        }
-    }
 }
 
 // CopySource is a header, not the request URI. Encode once, including literal %,
@@ -120,6 +113,17 @@ impl RemoteCopy for S3RemoteCopy {
         warnings: &'a dyn WarningSink,
         cancel: &'a CancelContext,
     ) -> PortFuture<'a, SaveOutcome> {
+        self.copy_checked(source, destination, None, warnings, cancel)
+    }
+
+    fn copy_checked<'a>(
+        &'a self,
+        source: &'a ObjectMetadata,
+        destination: &'a Location,
+        expected_destination: Option<&'a DestinationObservation>,
+        warnings: &'a dyn WarningSink,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, SaveOutcome> {
         Box::pin(async move {
             let source_id = self.store.id(&source.location, true)?;
             let dest = self.store.id(destination, true)?;
@@ -134,7 +138,18 @@ impl RemoteCopy for S3RemoteCopy {
             let plan = CopyPlan::new(source.size.ok_or_else(|| {
                 OperationError::new(ErrorKind::Input, "s3-copy", "source size is required")
             })?)?;
-            let source_match = self.mode.source_match(source)?;
+            let (conditions, source_match) = match self.mode {
+                CopyMode::Move => (
+                    super::WriteConditions::absent(),
+                    self.mode.source_match(source)?,
+                ),
+                CopyMode::Copy(_) => (
+                    super::WriteConditions::new(expected_destination)?,
+                    expected_destination
+                        .map(|_| super::WriteConditions::etag(source))
+                        .transpose()?,
+                ),
+            };
             let storage = self.mode.storage(source)?;
             let encoded = copy_source(source_id);
             let result = if plan.parts == 0 {
@@ -144,6 +159,7 @@ impl RemoteCopy for S3RemoteCopy {
                         let encoded = &encoded;
                         let source_match = source_match.clone();
                         let storage = storage.clone();
+                        let conditions = &conditions;
                         async move {
                             let output = self
                                 .store
@@ -154,7 +170,8 @@ impl RemoteCopy for S3RemoteCopy {
                                 .metadata_directive(aws_sdk_s3::types::MetadataDirective::Copy)
                                 .copy_source(encoded)
                                 .set_copy_source_if_match(source_match)
-                                .set_if_none_match(self.mode.destination_match())
+                                .set_if_match(conditions.if_match.clone())
+                                .set_if_none_match(conditions.if_none_match.clone())
                                 .storage_class(storage)
                                 .customize()
                                 .config_override(config)
@@ -180,8 +197,17 @@ impl RemoteCopy for S3RemoteCopy {
                 )
                 .await
             } else {
-                self.multipart(plan, &encoded, source, destination, warnings, cancel)
-                    .await
+                self.multipart(
+                    plan,
+                    &encoded,
+                    source,
+                    destination,
+                    warnings,
+                    cancel,
+                    &conditions,
+                    source_match,
+                )
+                .await
             };
             let copy_etag = result.map_err(|mut e| {
                 e.context.source_uri = Some(source.location.display());
@@ -295,9 +321,10 @@ impl S3RemoteCopy {
         destination: &Location,
         warnings: &dyn WarningSink,
         cancel: &CancelContext,
+        conditions: &super::WriteConditions,
+        source_match: Option<String>,
     ) -> Result<String, OperationError> {
         let dest = self.store.id(destination, true)?;
-        let source_match = self.mode.source_match(source)?;
         let storage = self.mode.storage(source)?;
         let created = mutate(
             self.store.authenticated(cancel, |config| {
@@ -331,7 +358,7 @@ impl S3RemoteCopy {
                     "upload ID unavailable; incomplete upload may remain for Lifecycle cleanup",
                 )
             })?;
-        let mut inflight = crate::parts::PartScheduler::new();
+        let mut inflight = crate::parts::PartScheduler::new(self.store.write_jobs);
         let failed = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
         let result = async {
             let mut next = 1;
@@ -341,7 +368,10 @@ impl S3RemoteCopy {
                 cancel.check("s3-copy-part")?;
                 // Drain completions before scheduling replacements. The shared
                 // failure flag prevents a completed failure being overtaken.
-                while next <= plan.parts && inflight.len() < 4 && failed.lock().unwrap().is_none() {
+                while next <= plan.parts
+                    && inflight.has_capacity()
+                    && failed.lock().unwrap().is_none()
+                {
                     cancel.check("s3-copy-part")?;
                     let (offset, len) = plan.part(next).unwrap();
                     let number = next;
@@ -496,7 +526,8 @@ impl S3RemoteCopy {
                             .upload_id(upload)
                             .mpu_object_size(plan.size as i64)
                             .multipart_upload(parts)
-                            .set_if_none_match(self.mode.destination_match())
+                            .set_if_match(conditions.if_match.clone())
+                            .set_if_none_match(conditions.if_none_match.clone())
                             .customize()
                             .config_override(config)
                             .send()

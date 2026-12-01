@@ -26,7 +26,7 @@ fn lstat_path(path: &Path) -> PathBuf {
 }
 
 fn metadata(location: Location, stat: std::fs::Metadata) -> ObjectMetadata {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let kind = if stat.is_symlink() {
         EntryKind::Symlink
     } else if stat.is_file() {
@@ -48,7 +48,15 @@ fn metadata(location: Location, stat: std::fs::Metadata) -> ObjectMetadata {
         restore_state: archive_domain::RestoreState::NotRequired,
         queried_at: Some(std::time::SystemTime::now()),
         store_modified: stat.modified().ok(),
-        version_token: None,
+        version_token: (kind == EntryKind::File).then(|| {
+            format!(
+                "{}:{}:{}:{}",
+                stat.dev(),
+                stat.ino(),
+                stat.ctime(),
+                stat.ctime_nsec()
+            )
+        }),
     }
 }
 

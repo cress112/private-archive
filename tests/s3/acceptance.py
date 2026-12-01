@@ -193,6 +193,20 @@ def functional(binary,endpoint):
             keys=[item["Key"]for page in ADMIN.get_paginator("list_objects_v2").paginate(Bucket=BUCKET,Prefix=prefix)for item in page.get("Contents",[])]
             assert keys==[prefix+"a"],keys
             (tree/"a").write_bytes(b"replacement");cli(binary,endpoint,work,["cp",str(tree/"a"),f"s3://{BUCKET}/{prefix}a"])
+            (tree/"added").write_bytes(b"fresh")
+            resync = ["cp", str(tree), f"s3://{BUCKET}/{prefix}", "--recursive",
+                      "--recursive-depth", "1", "--match", "mtime"]
+            result = cli(binary, endpoint, work, resync)
+            assert result["wire_upload_bytes"] == 5 and result["requests"]["PUT"] == 1
+            assert "copy skipped: 1 same, 0 unknown" in (work/"stderr").read_text()
+            (tree/"added").write_bytes(b"edit!")
+            os.utime(tree/"added", (1_700_000_000, 1_700_000_000))
+            result = cli(binary, endpoint, work, resync)
+            assert result["wire_upload_bytes"] == 5 and result["requests"]["PUT"] == 1
+            assert ADMIN.get_object(Bucket=BUCKET, Key=prefix+"added")["Body"].read() == b"edit!"
+            result = cli(binary, endpoint, work, resync)
+            assert "PUT" not in result["requests"] and "GET" not in result["requests"] and not (work/"stdout").read_bytes()
+            assert "copy skipped: 2 same, 0 unknown" in (work/"stderr").read_text()
             ADMIN.put_object(Bucket=BUCKET,Key=prefix+"b.tmp",Body=b"external")
             output=work/"out";cli(binary,endpoint,work,["cp",f"s3://{BUCKET}/{prefix}",str(output),"--recursive","--ignore",""])
             assert (output/"a").read_bytes()==b"replacement";assert (output/"b.tmp").read_bytes()==b"external"
@@ -205,7 +219,7 @@ def functional(binary,endpoint):
         finally:
             for page in ADMIN.get_paginator("list_objects_v2").paginate(Bucket=BUCKET,Prefix=prefix):
                 for item in page.get("Contents",[]):ADMIN.delete_object(Bucket=BUCKET,Key=item["Key"])
-    return ["recursive trailing slash layout","recursive depth 1","configured ignore","runtime empty ignore override","local and S3 overwrite","destination ignore without GET","ignored symlink","symlink/FIFO rejection before body"]
+    return ["recursive trailing slash layout","recursive depth 1","configured ignore","runtime empty ignore override","local and S3 overwrite","incremental mtime copy with additions and same-size changes","destination ignore without GET","ignored symlink","symlink/FIFO rejection before body"]
 
 def parallel_copy(binary, endpoint):
     prefix = f"cli-parallel-{uuid.uuid4().hex}/"

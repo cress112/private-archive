@@ -1,11 +1,12 @@
 //! GUI startup and local browsing. UI types stay outside the shared core.
 use archive_config::{Overrides, Paths, Settings};
-use archive_domain::{Location, LogLevel, OperationError};
+use archive_domain::{CopyAction, CopyMatch, Location, LogLevel, OperationError};
 use archive_index::{
     BrowseControl, BrowseProjection, BrowseRequest, BrowseTarget, IndexBrowse, IndexListing,
     ListingPage, ListingSummary, SortSpec,
 };
-use archive_infra::{SqliteIndex, prepare_index_path};
+use archive_infra::{S3WriteJobs, SqliteIndex, prepare_index_path};
+use archive_sync::{CopyJobs, CopyPreflightJobs};
 use clap::Parser;
 use std::{ffi::OsString, path::PathBuf};
 
@@ -39,6 +40,36 @@ pub struct GuiArgs {
         help = "Override copy.retry-count (additional attempts per file, default: 0)"
     )]
     pub retry_count: Option<u32>,
+    #[arg(long = "match", value_parser = ["checksum", "mtime", "mtime-and-checksum"], help = "Override copy.match")]
+    pub copy_match: Option<String>,
+    #[arg(long = "on-same", value_parser = ["overwrite", "skip", "ask"], help = "Override copy.on-same")]
+    pub copy_on_same: Option<String>,
+    #[arg(long = "on-unknown", value_parser = ["overwrite", "skip", "ask"], help = "Handle files that cannot be compared (default: ask)")]
+    pub copy_on_unknown: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Concurrent file copies per copy operation (1–10, default: 2)"
+    )]
+    pub copy_jobs: Option<CopyJobs>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Concurrent copy preflight checks (1–32, default: 8)"
+    )]
+    pub preflight_jobs: Option<CopyPreflightJobs>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Concurrent S3 writes per copy or move operation (1–10, default: 4)"
+    )]
+    pub s3_write_jobs: Option<S3WriteJobs>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Concurrent GUI operations (1–4, default: 2)"
+    )]
+    pub operation_jobs: Option<jobs::OperationJobs>,
     #[arg(long, value_parser = ["Bulk", "Standard"])]
     pub restore_tier: Option<String>,
     #[arg(
@@ -86,6 +117,9 @@ pub struct PreparedGui {
     pub paths: Paths,
     pub settings: Settings,
     pub namespace: String,
+    pub copy_jobs: CopyJobs,
+    pub preflight_jobs: CopyPreflightJobs,
+    pub s3_write_jobs: S3WriteJobs,
 }
 impl GuiArgs {
     pub fn prepare(&self, paths: Paths) -> Result<PreparedGui, StartupError> {
@@ -97,6 +131,25 @@ impl GuiArgs {
                 index_location: self.index_location.clone(),
                 data_class: self.data_class.clone(),
                 copy_retry_count: self.retry_count,
+                copy_match: self
+                    .copy_match
+                    .as_deref()
+                    .map(str::parse::<CopyMatch>)
+                    .transpose()
+                    .map_err(archive_config::ConfigError::Invalid)?,
+                copy_on_same: self
+                    .copy_on_same
+                    .as_deref()
+                    .map(str::parse::<CopyAction>)
+                    .transpose()
+                    .map_err(archive_config::ConfigError::Invalid)?,
+                copy_on_unknown: self
+                    .copy_on_unknown
+                    .as_deref()
+                    .map(str::parse::<CopyAction>)
+                    .transpose()
+                    .map_err(archive_config::ConfigError::Invalid)?,
+
                 restore_tier: self.restore_tier.clone(),
                 ignore,
                 log_level: self.log_level.clone(),
@@ -114,6 +167,9 @@ impl GuiArgs {
             paths,
             settings,
             namespace,
+            copy_jobs: self.copy_jobs.unwrap_or_default(),
+            preflight_jobs: self.preflight_jobs.unwrap_or_default(),
+            s3_write_jobs: self.s3_write_jobs.unwrap_or_default(),
         })
     }
 }

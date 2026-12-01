@@ -1,6 +1,6 @@
 use crate::progress::{FileAction, FilePhase, FileProgress, Progress, TransferProgress};
 use crate::{IgnoreFilter, RemoteActivity, Selection};
-use archive_domain::{ErrorKind, Location, ObjectMetadata, OperationError, Warning};
+use archive_domain::{Checksum, ErrorKind, Location, ObjectMetadata, OperationError, Warning};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::{io::AsyncRead, sync::watch, time::Instant};
 
@@ -275,6 +275,16 @@ pub trait Loader: Send + Sync {
         location: &'a Location,
         cancel: &'a CancelContext,
     ) -> PortFuture<'a, ObjectMetadata>;
+    /// Compute a comparable whole-file checksum when the adapter supports it.
+    fn checksum<'a>(
+        &'a self,
+        _metadata: &'a ObjectMetadata,
+        _expected: &'a Checksum,
+        _cancel: &'a CancelContext,
+    ) -> PortFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn enumerate<'a>(
         &'a self,
         selection: &'a Selection,
@@ -315,6 +325,16 @@ pub trait RemoteCopy: Send + Sync {
         warnings: &'a dyn WarningSink,
         cancel: &'a CancelContext,
     ) -> PortFuture<'a, SaveOutcome>;
+    fn copy_checked<'a>(
+        &'a self,
+        source: &'a ObjectMetadata,
+        destination: &'a Location,
+        _expected_destination: Option<&'a DestinationObservation>,
+        warnings: &'a dyn WarningSink,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, SaveOutcome> {
+        self.copy(source, destination, warnings, cancel)
+    }
 }
 
 pub trait WarningSink: Send + Sync {
@@ -333,6 +353,15 @@ pub trait Saver: Send + Sync {
         source: &'a ObjectMetadata,
         cancel: &'a CancelContext,
     ) -> PortFuture<'a, Box<dyn WriteSession>>;
+    fn begin_checked<'a>(
+        &'a self,
+        destination: &'a Location,
+        source: &'a ObjectMetadata,
+        _expected_destination: Option<&'a DestinationObservation>,
+        cancel: &'a CancelContext,
+    ) -> PortFuture<'a, Box<dyn WriteSession>> {
+        self.begin(destination, source, cancel)
+    }
 }
 
 /// A failed write/finish is terminal. Call abort explicitly to observe cleanup
@@ -429,6 +458,8 @@ pub struct ResolvedCopy {
     pub destination_observation: DestinationObservation,
     #[serde(default)]
     pub retries_used: u32,
+    #[serde(default)]
+    pub disposition: CopyDisposition,
 }
 pub trait PlanStore: Send + Sync {
     fn set_cleanup_deadline(&mut self, _deadline: Instant) {}
@@ -439,7 +470,43 @@ pub trait PlanStore: Send + Sync {
     ) -> PortFuture<'a, ()>;
     fn seal<'a>(&'a mut self, cancel: &'a CancelContext) -> PortFuture<'a, ()>;
     fn next<'a>(&'a mut self, cancel: &'a CancelContext) -> PortFuture<'a, Option<ResolvedCopy>>;
+    fn rewind(&mut self) -> PortFuture<'_, ()> {
+        Box::pin(async {
+            Err(OperationError::new(
+                ErrorKind::Unsupported,
+                "cp-manifest",
+                "manifest cannot be rewound",
+            ))
+        })
+    }
     fn discard<'a>(&'a mut self) -> PortFuture<'a, ()>;
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CopyDisposition {
+    #[default]
+    Transfer,
+    Skip(CopyReason),
+    Confirm(CopyReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CopyReason {
+    Same,
+    MtimeUnavailable,
+    ChecksumUnavailable,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CopySkips {
+    pub same: u64,
+    pub unknown: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CopyConfirmation {
+    pub same: u64,
+    pub unknown: u64,
 }
 
 pub struct CopyOutcome {
@@ -450,6 +517,30 @@ pub struct CopyOutcome {
 }
 pub trait OperationObserver: WarningSink {
     fn copied<'a>(&'a self, outcome: CopyOutcome) -> PortFuture<'a, ()>;
+    fn copy_candidate<'a>(
+        &'a self,
+        _source: &'a Location,
+        _destination: &'a Location,
+        _reason: CopyReason,
+    ) -> PortFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn confirm_copy<'a>(
+        &'a self,
+        _summary: CopyConfirmation,
+        _cancel: &'a CancelContext,
+    ) -> PortFuture<'a, bool> {
+        Box::pin(async {
+            Err(OperationError::new(
+                ErrorKind::Unsupported,
+                "cp-confirm",
+                "copy confirmation is unavailable",
+            ))
+        })
+    }
+    fn copy_skips(&self, _skips: CopySkips) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn ignored<'a>(&'a self, warning: Warning, _direct: bool) -> PortFuture<'a, ()> {
         self.warn(warning)
     }
@@ -459,6 +550,7 @@ pub trait OperationObserver: WarningSink {
 }
 #[derive(Debug, Default)]
 pub struct CopySummary {
+    pub skips: CopySkips,
     pub files: u64,
     pub bytes: u64,
     pub warnings: u64,

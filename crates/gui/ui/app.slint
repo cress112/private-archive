@@ -144,7 +144,7 @@ export component AppWindow inherits Window {
                 Button { width: 120px; text: "復元要求"; enabled: root.marked-actions-enabled; clicked => { root.row-action(2, {}); } }
                 Button { width: 142px; text: "ローカルからコピー"; enabled: !root.blocked; clicked => { root.choose-upload(0); } }
                 Rectangle { horizontal-stretch: 1; }
-                Button { width: 174px; text: root.confirmation-count > 0 ? "削除確認待ち (" + root.confirmation-count + ")" : root.active-count > 0 ? "操作結果 · 実行中 " + root.active-count : "操作結果"; enabled: !root.blocked; clicked => { root.open-jobs(); } }
+                Button { width: 174px; text: root.confirmation-count > 0 ? "確認待ち (" + root.confirmation-count + ")" : root.active-count > 0 ? "操作結果 · 実行中 " + root.active-count : "操作結果"; enabled: !root.blocked; clicked => { root.open-jobs(); } }
             }
             if root.upload-active: HorizontalLayout { padding-left: 16px; padding-right: 16px; padding-top: 6px; padding-bottom: 6px; spacing: 8px;
                 Text {
